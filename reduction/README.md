@@ -21,7 +21,9 @@ Taken from the challenge definition (`challenges/medium/4_reduction/challenge.py
 - The 8 functional tests: `[1..8]`, `[-2.5, 1.5, -1, 2]`, `[42]`, 1024 zeros, 1024 ones, `[1..5]`,
   10,000 values in U[-1000, 1000), 15,000,000 values in U[0, 1000).
 - Performance test: N = 4,194,304 values in U[0, 1000).
-- CUDA 12.8, compiled for `sm_80` with `-O3`. Override with `NVCC_FLAGS="..." ./submit.sh ...`.
+- CUDA 12.8, compiled with `-O3 -arch=sm_80 -rdc=true`. With `-rdc=true` the register counts match what
+  LeetGPU shows (checked on the SwiGLU v1 kernel: 94 here and on LeetGPU, 93 without `-rdc=true`).
+  Override with `NVCC_FLAGS="..." ./submit.sh ...`.
 
 ## Where it differs
 

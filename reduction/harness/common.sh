@@ -1,6 +1,6 @@
 # Shared by run.sh and submit.sh. Sourced from the repository root.
 export PATH=/usr/local/cuda-12.8/bin:$PATH
-NVCC_FLAGS=${NVCC_FLAGS:-"-O3 -arch=sm_80"}
+NVCC_FLAGS=${NVCC_FLAGS:-"-O3 -arch=sm_80 -rdc=true"}
 
 # build <absolute path to solution.cu>: sets BIN and PTXAS_LOG, exits on compile error.
 build() {
