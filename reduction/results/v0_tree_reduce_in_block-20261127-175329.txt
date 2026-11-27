@@ -1,0 +1,17 @@
+== v0_tree_reduce_in_block  (release 12.8, flags: -O3 -arch=sm_80 -rdc=true)
+CUDA error in cudaMalloc(input): an illegal memory access was encountered
+GPU: NVIDIA A100-PCIE-40GB, 108 SMs, L2 40 MB, peak memory bandwidth 1555 GB/s
+PASS  basic_example                                got=36  expected=36  |diff|=0  allowed=0.00037
+PASS  negative_numbers                             got=0  expected=0  |diff|=0  allowed=1e-05
+PASS  single_element                               got=42  expected=42  |diff|=0  allowed=0.00043
+  CUDA error: an illegal memory access was encountered
+FAIL  all_zeros (N=1024)
+
+Resource usage (ptxas -v):
+Kernel                                   Registers  Shared Mem   Stack  Const Mem  Spill st/ld
+reduce_sum_tree_in_block                        12      1024 B     0 B      372 B        0/0 B
+Shared Mem is static shared memory only; dynamic shared memory from the launch is not counted.
+
+Result: Failed
+Note: LeetGPU runs on an A100 80GB (1,935-2,039 GB/s); memory-bound times here on an A100 40GB
+      (1,555 GB/s) should be roughly 20-25% slower when data comes from DRAM.

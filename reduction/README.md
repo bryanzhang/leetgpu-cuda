@@ -6,6 +6,7 @@ for iterating without using the daily submission limit.
 ```bash
 ./run.sh solutions/v1.cu      # like "Run": compile + the example test
 ./submit.sh solutions/v1.cu   # like "Submit": 8 functional tests, the performance test, resource usage
+./debug.sh solutions/v1.cu functional memcheck   # compute-sanitizer: faulting source line
 ```
 
 Put each version of your code in `solutions/`. `submit.sh` also saves its output to

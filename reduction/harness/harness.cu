@@ -108,7 +108,15 @@ bool call_solve(DeviceBuffers& b) {
     cudaError_t launch = cudaGetLastError();
     cudaError_t exec = cudaDeviceSynchronize();
     if (launch != cudaSuccess || exec != cudaSuccess) {
-        std::printf("  CUDA error: %s\n", cudaGetErrorString(launch != cudaSuccess ? launch : exec));
+        cudaError_t e = launch != cudaSuccess ? launch : exec;
+        std::printf("  CUDA error: %s\n", cudaGetErrorString(e));
+        // Errors such as illegal memory access poison the whole CUDA context: every later
+        // CUDA call in this process fails, so the remaining tests cannot run.
+        if (cudaPeekAtLastError() != cudaSuccess || e == cudaErrorIllegalAddress || e == cudaErrorLaunchFailure) {
+            std::printf("  The CUDA context is now unusable; remaining tests skipped.\n"
+                        "  Tip: find the faulting line with ./debug.sh <solution.cu> <test mode>\n");
+            std::exit(1);
+        }
         return false;
     }
     return true;
@@ -228,6 +236,7 @@ void print_gpu() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);  // keep stdout and stderr in order when piped
     std::string mode = argc > 1 ? argv[1] : "submit";
     print_gpu();
     if (mode == "example") {
