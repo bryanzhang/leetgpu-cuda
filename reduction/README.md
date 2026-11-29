@@ -5,7 +5,7 @@ for iterating without using the daily submission limit.
 
 ```bash
 ./run.sh solutions/v1.cu      # like "Run": compile + the example test
-./submit.sh solutions/v1.cu   # like "Submit": 8 functional tests, the performance test, resource usage
+./submit.sh solutions/v1.cu   # like "Submit": 8 functional tests, the performance test, occupancy, resource usage
 ./debug.sh solutions/v1.cu functional memcheck   # compute-sanitizer: faulting source line
 ```
 
@@ -41,6 +41,13 @@ Taken from the challenge definition (`challenges/medium/4_reduction/challenge.py
   - *L2 cold*: L2 is flushed before every call, so the input comes from DRAM.
 - **Shared Mem** in the resource table is static shared memory from ptxas; dynamic shared
   memory requested at launch is not included.
+- **Occupancy** (not shown by LeetGPU): after the timing runs, `solve()` is called 5 more times
+  with CUPTI launch tracing (what nsys uses). For each kernel it launches, the report shows the
+  grid, block and dynamic shared memory, the theoretical occupancy from
+  `cudaOccupancyMaxActiveBlocksPerMultiprocessor` and which resource limits it, the number of
+  waves, and the kernel's GPU time (L2 warm). Achieved occupancy needs Nsight Compute performance
+  counters, which rented containers usually do not allow (`ERR_NVGPUCTRPERM`). The report is
+  skipped under compute-sanitizer, which does not allow a second CUPTI subscriber.
 
 ## Self-check
 

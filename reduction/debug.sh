@@ -18,5 +18,5 @@ source harness/common.sh
 name=$(basename "${src%.cu}")
 mkdir -p build
 # shellcheck disable=SC2086
-nvcc $NVCC_FLAGS -lineinfo -o "build/$name.debug" harness/harness.cu "$src"
+nvcc $NVCC_FLAGS -lineinfo -o "build/$name.debug" harness/harness.cu "$src" $HARNESS_LIBS
 compute-sanitizer --tool "$tool" --show-backtrace device "build/$name.debug" "$mode"
