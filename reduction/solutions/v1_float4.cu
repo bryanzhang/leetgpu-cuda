@@ -13,6 +13,7 @@ __global__ void reduce_sum(const float* input, float* output, int N) {
     __syncthreads();
 
     // reduce in block
+#pragma unroll
     for (int stride = 1; stride < NUM_THREADS; stride *= 2) {
         auto mask = (stride * 2 - 1);
 	if ((idx & mask) == 0) [[unlikely]] {
