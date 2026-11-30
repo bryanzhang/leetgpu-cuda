@@ -77,7 +77,7 @@ __global__ void reduce_sum_naive(const float* input, float* output, int N) {
 // input, output are device pointers
 extern "C" void solve(const float* input, float* output, int N) {
     int num_threads = NUM_THREADS;
-    if ((N % 1024) != 0) {
+    if ((N % (4 * NUM_THREADS)) != 0) {
         int blocks = (N + num_threads - 1) / num_threads;
         cudaMemsetAsync(output, 0, sizeof(float));
         reduce_sum_naive<<<blocks, num_threads>>>(input, output, N);
