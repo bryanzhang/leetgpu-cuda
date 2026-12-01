@@ -15,5 +15,5 @@ extern "C" void solve(const float* input, float* output, int rows, int cols) {
                        (rows + threadsPerBlock.y - 1) / threadsPerBlock.y);
 
     matrix_transpose_kernel<<<blocksPerGrid, threadsPerBlock>>>(input, output, rows, cols);
-    cudaDeviceSynchronize();
+    // cudaDeviceSynchronize();
 }
