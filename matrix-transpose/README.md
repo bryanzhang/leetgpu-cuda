@@ -1,4 +1,4 @@
-# leetgpu-matrix-transpose
+# Matrix Transpose
 
 A local stand-in for the LeetGPU [Matrix Transpose](https://leetgpu.com/challenges/matrix-transpose)
 judge, for iterating without using the daily submission limit.

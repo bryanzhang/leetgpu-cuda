@@ -1,4 +1,4 @@
-# leetgpu-rms-normalization
+# RMS Normalization
 
 A local stand-in for the LeetGPU [RMS Normalization](https://leetgpu.com/challenges/rms-normalization)
 judge, for iterating without using the daily submission limit.

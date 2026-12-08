@@ -1,4 +1,4 @@
-# leetgpu-softmax
+# Softmax
 
 A local stand-in for the LeetGPU [Softmax](https://leetgpu.com/challenges/softmax) judge,
 for iterating without using the daily submission limit.

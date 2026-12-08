@@ -1,4 +1,4 @@
-# leetgpu-dot-product
+# Dot Product
 
 A local stand-in for the LeetGPU [Dot Product](https://leetgpu.com/challenges/dot-product) judge,
 for iterating without using the daily submission limit.

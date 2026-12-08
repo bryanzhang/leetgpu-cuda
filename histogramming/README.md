@@ -1,4 +1,4 @@
-# leetgpu-histogramming
+# Histogramming
 
 A local stand-in for the LeetGPU [Histogramming](https://leetgpu.com/challenges/histogramming) judge, for
 iterating without using the daily submission limit.

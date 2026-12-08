@@ -1,4 +1,4 @@
-# leetgpu-reduction
+# Reduction
 
 A local stand-in for the LeetGPU [Reduction](https://leetgpu.com/challenges/reduction) judge,
 for iterating without using the daily submission limit.

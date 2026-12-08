@@ -1,4 +1,4 @@
-# leetgpu-prefix-sum
+# Prefix Sum
 
 A local stand-in for the LeetGPU [Prefix Sum](https://leetgpu.com/challenges/prefix-sum) judge, for
 iterating without using the daily submission limit.

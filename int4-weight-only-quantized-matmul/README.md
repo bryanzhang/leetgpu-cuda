@@ -1,4 +1,4 @@
-# leetgpu-int4-weight-only-quantized-matmul
+# INT4 Weight-Only Quantized MatMul
 
 A local stand-in for the LeetGPU
 [INT4 Weight-Only Quantized MatMul](https://leetgpu.com/challenges/int4-weight-only-quantized-matmul)
