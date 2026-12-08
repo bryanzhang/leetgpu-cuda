@@ -1,26 +1,30 @@
 # leetgpu-cuda
 
-My CUDA solutions to [LeetGPU](https://leetgpu.com) challenges, one version at a time, each with a
+My CUDA solutions to [LeetGPU](https://leetgpu.com) challenges, one version at a time, most with a
 local judge that mirrors the challenge's tests so versions can be compared on a rented A100 without
 using the daily submission limit.
 
 | # | Challenge | Directory | What it covers | Best on LeetGPU (A100 80GB) | Write-up (Chinese) |
 |---|---|---|---|---|---|
-| 1 | [Reduction](https://leetgpu.com/challenges/reduction) | [reduction/](reduction/) | Shared-memory tree reduction, `float4` loads, warp shuffle (`__shfl_xor_sync`), fewer and larger blocks with strided access | 0.03 ms, 95.7th percentile (`v4_multi_float4`) | [Douban](https://www.douban.com/topic/506988765/) |
-| 2 | [Dot Product](https://leetgpu.com/challenges/dot-product) | [dot-product/](dot-product/) | Multiply fused into `float4` loads, registers vs occupancy, "last block finishes" instead of a memset | 0.05 ms (the percentile is skewed by older results at N = 5) | [Douban](https://www.douban.com/topic/507229644/) |
-| 3 | [Softmax](https://leetgpu.com/challenges/softmax) | [softmax/](softmax/) | Three kernels down to one: online softmax (max and sum in one pass), cross-block combine by the last block | 0.04 ms, 93.1 (`v2_online_softmax`) | [Douban](https://www.douban.com/topic/507297238/) |
-| 4 | [RMS Normalization](https://leetgpu.com/challenges/rms-normalization) | [rms-normalization/](rms-normalization/) | `float4` loads, warp-shuffle sum of squares, last-block finish with acquire/release atomics | 0.04 ms, 91.2 (`v0`) | [Douban](https://www.douban.com/topic/507355309/) |
-| 5 | [Matrix Transpose](https://leetgpu.com/challenges/matrix-transpose) | [matrix-transpose/](matrix-transpose/) | Shared-memory tiles with padding against bank conflicts, coalesced reads and writes (35% to 78% of peak bandwidth) | 0.25 ms, 95.4 (`v1`) | [Douban](https://www.douban.com/topic/507426054/) |
-| 6 | [INT4 Weight-Only Quantized MatMul](https://leetgpu.com/challenges/int4-weight-only-quantized-matmul) | [int4-weight-only-quantized-matmul/](int4-weight-only-quantized-matmul/) | The GEMM path: shared-memory and register tiling, XOR swizzle, Tensor Cores (`mma.sync` + `ldmatrix`), `cp.async` double buffering and a multi-stage pipeline, cheaper INT4 decode (`lop3` / `prmt` / `HFMA2`) | 1.07 ms, #3 on the leaderboard, 72.2 (`v9`) | [Douban](https://www.douban.com/topic/507584611/) |
-| 7 | [Prefix Sum](https://leetgpu.com/challenges/prefix-sum) | [prefix-sum/](prefix-sum/) | Warp-shuffle scan, Blelloch down-sweep, single-pass decoupled look-back (95% of memcpy at N = 10^8) | 0.03 ms, 94.3 (`v6`) | [Douban](https://www.douban.com/topic/507655871/) |
-| 8 | [Histogramming](https://leetgpu.com/challenges/histogramming) | [histogramming/](histogramming/) | Shared-memory privatization, single-kernel cross-block merge, strided `int4` loads (kernel at about 90% of peak bandwidth); `__match_any_sync` warp aggregation measured and rejected | 0.18 ms, 90.5 (an earlier draft of `v2`) | [Douban](https://www.douban.com/topic/507878180/) |
+| 1 | [Swish-Gated Linear Unit](https://leetgpu.com/challenges/swish-gated-linear-unit) | [swish-gated-linear-unit/](swish-gated-linear-unit/) | `float4` with interleaved access, `__fdividef`; at 600 KB the time is launch and sync overhead, so cutting registers from 94 to 64 changed nothing | 0.03 ms, 86.9th percentile (`v3`) | |
+| 2 | [Reduction](https://leetgpu.com/challenges/reduction) | [reduction/](reduction/) | Shared-memory tree reduction, `float4` loads, warp shuffle (`__shfl_xor_sync`), fewer and larger blocks with strided access | 0.03 ms, 95.7 (`v4_multi_float4`) | |
+| 3 | [Dot Product](https://leetgpu.com/challenges/dot-product) | [dot-product/](dot-product/) | Multiply fused into `float4` loads, registers vs occupancy, "last block finishes" instead of a memset | 0.05 ms (the percentile is skewed by older results at N = 5) | |
+| 4 | [Softmax](https://leetgpu.com/challenges/softmax) | [softmax/](softmax/) | Three kernels down to one: online softmax (max and sum in one pass), cross-block combine by the last block | 0.04 ms, 93.1 (`v2_online_softmax`) | |
+| 5 | [RMS Normalization](https://leetgpu.com/challenges/rms-normalization) | [rms-normalization/](rms-normalization/) | `float4` loads, warp-shuffle sum of squares, last-block finish with acquire/release atomics | 0.04 ms, 91.2 (`v0`) | |
+| 6 | [Matrix Transpose](https://leetgpu.com/challenges/matrix-transpose) | [matrix-transpose/](matrix-transpose/) | Shared-memory tiles with padding against bank conflicts, coalesced reads and writes (35% to 78% of peak bandwidth) | 0.25 ms, 95.4 (`v1`) | |
+| 7 | [INT4 Weight-Only Quantized MatMul](https://leetgpu.com/challenges/int4-weight-only-quantized-matmul) | [int4-weight-only-quantized-matmul/](int4-weight-only-quantized-matmul/) | The GEMM path: shared-memory and register tiling, XOR swizzle, Tensor Cores (`mma.sync` + `ldmatrix`), `cp.async` double buffering and a multi-stage pipeline, cheaper INT4 decode (`lop3` / `prmt` / `HFMA2`) | 1.07 ms, #3 on the leaderboard, 72.2 (`v9`) | |
+| 8 | [Prefix Sum](https://leetgpu.com/challenges/prefix-sum) | [prefix-sum/](prefix-sum/) | Warp-shuffle scan, Blelloch down-sweep, single-pass decoupled look-back (95% of memcpy at N = 10^8) | 0.03 ms, 94.3 (`v6`) | |
+| 9 | [Histogramming](https://leetgpu.com/challenges/histogramming) | [histogramming/](histogramming/) | Shared-memory privatization, single-kernel cross-block merge, strided `int4` loads (kernel at about 90% of peak bandwidth); `__match_any_sync` warp aggregation measured and rejected | 0.18 ms, 90.5 (an earlier draft of `v2`) | |
 
 Times are as LeetGPU reports them (0.01 ms resolution). Each directory's README lists what its judge
-matches and how it times the code; the write-ups have the numbers for every version.
+matches and how it times the code. The write-ups, one post per challenge, are the blog series
+[LeetGPU CUDA 练习](https://bryanzhang.github.io/series/leetgpu-cuda-%E7%BB%83%E4%B9%A0/), which starts with
+Vector Addition (done before this repo, so its code is only in the post); each row links its post once it is out.
 
 ## Layout
 
-Every directory is self-contained:
+Every directory except `swish-gated-linear-unit/` (solved directly on LeetGPU, no local judge) is
+self-contained:
 
 ```
 <challenge>/
