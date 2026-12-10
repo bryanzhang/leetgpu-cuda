@@ -1,3 +1,4 @@
+
 #include <cuda_runtime.h>
 #include <cfloat>
 #include <utility>
@@ -7,6 +8,7 @@
 const int MAX_M = 10000;
 const int MAX_E = 256;
 const int THREADS_PER_BLOCK = 256;
+const int WARPS_PER_BLOCK = THREADS_PER_BLOCK / 32;
 
 __device__ float g_sums[MAX_M] = { 0.0f, };
 __device__ float g_maxes[MAX_M] = { -FLT_MAX, };
@@ -67,91 +69,90 @@ __device__ __forceinline__ void device_swap(T& a, T& b) {
 }
 
 // TODO: optimize for the specified shape.
+// TODO: reduce warp conflicts.
 template <int STATIC_E = -1, int STATIC_M = -1, int STATIC_K = -1>
 __global__ void topk_gating(const float* logits, float* topk_weights, int* topk_indices,
         int M, int E, int k) {
     extern __shared__ __align__(16) unsigned char smm[];
-    float* s_maxes = (float*)smm;  // [THREADS_PER_BLOCK / 32][min(k, 32)]
-    int* s_indices = (int*)(s_maxes + THREADS_PER_BLOCK / 32 * min(k, 32));  // [THREADS_PER_BLOCK / 32][min(k, 32)];
-    int* s_sums = (int*)(s_indices + THREADS_PER_BLOCK / 32 * min(k, 32));  // [THREADS_PER_BLOCK / 32]
+    const int num_channels = min(k, 32);
+    float* s_maxes = (float*)smm;  // [WARPS_PER_BLOCK][num_channels)]
+    int* s_indices = (int*)(s_maxes + WARPS_PER_BLOCK * num_channels);  // [WARPS_PER_BLOCK][num_channels];
+    float* s_topk = (float*)(s_indices + WARPS_PER_BLOCK * num_channels);  // k elems
+    int* s_topk_indices = (int*)(s_topk + k);  // k elems
+    float* s_block_sum = (float*)(s_topk_indices + k);  // 1 elem
 
-    // reduce in per warp, to produce topk elements and corresponding lane ids.
+    // 1.reduce in per warp, to produce topk elements and corresponding lane ids.
     int lane_id = (threadIdx.x % 32), warp_id = threadIdx.x / 32, max_lane_id;
-    if (lane_id < min(k, 32)) {
-        s_maxes[warp_id * min(k, 32) + lane_id] = -FLT_MAX;
+    if (lane_id < num_channels) {  // TODO: 不需要？删掉?
+        s_maxes[warp_id * num_channels + lane_id] = -FLT_MAX;
     }
+    if (threadIdx.x == 0) {
+        *s_block_sum = 0.0f;
+    }
+
     float max, my_ballot_value;
     float my_value = threadIdx.x < E ? logits[blockIdx.x * E + threadIdx.x] : -FLT_MAX;
-    warp_reduce_max_and_lane(my_value, max, max_lane_id);
-    float my_sum = threadIdx.x < E ? exp(my_value - max) : 0.0f;
-    my_sum = warp_reduce_sum(my_sum);
     bool promoted = false;
-    if (max_lane_id == lane_id) {
-	    printf("block=%d, warp=%d, max=%f, lane=%d, my_sum=%f\n", blockIdx.x, warp_id, max, lane_id, my_sum);
-        s_maxes[warp_id * min(k, 32) + 0] = my_value;
-        s_indices[warp_id * min(k, 32) + 0] = threadIdx.x;
-        s_sums[warp_id] = my_sum;
-        promoted = true;
-    }
-    for (int i = 1; i < min(k, 32); ++i) {
+    for (int i = 0; i < num_channels; ++i) {
         my_ballot_value = (!promoted ? my_value : -FLT_MAX);
         warp_reduce_max_and_lane(my_ballot_value, max, max_lane_id);
         if (max_lane_id == lane_id) {
-            s_maxes[warp_id * min(k, 32) + i] = my_value;  // [warp_id][i]
-            s_indices[warp_id * min(k, 32) + i] = threadIdx.x;
+            s_maxes[warp_id * num_channels + i] = my_value;  // [warp_id][i]
+            s_indices[warp_id * num_channels + i] = threadIdx.x;
             promoted = true;
         }
     }
     __syncthreads();
 
-    // reduce in per block
-    // first: pick every warp's i-th max value.
-    // second: one by one: max out, next value up to select the next, output weights and indices at the mean time.
-    my_value = lane_id * 32 + warp_id < E ? s_maxes[lane_id * min(k, 32) + warp_id] : -FLT_MAX;
-    warp_reduce_max_and_lane(my_value, max, max_lane_id);
-    // TODO(junhaozhang): 要跟最后一个换
-    if (lane_id * 32 + warp_id < E && max_lane_id == lane_id) {
-        device_swap(s_indices[lane_id * min(k, 32) + warp_id], s_indices[lane_id * min(k, 32) + 0]);
-        device_swap(s_maxes[lane_id * min(k, 32) + warp_id], s_maxes[lane_id * min(k, 32) + 0]);
+    // 2.reduce in per block
+    // first: warp-shuffle to select every channel's max value, and put at 0-th position.
+    // TODO(junhaozhang): group several channels to one channel.
+    for (int channel = warp_id; channel < num_channels; channel += WARPS_PER_BLOCK) {
+        my_value = lane_id < WARPS_PER_BLOCK ? s_maxes[lane_id * num_channels + channel] : -FLT_MAX;
+        warp_reduce_max_and_lane(my_value, max, max_lane_id);
+        if (max_lane_id == lane_id) {
+            device_swap(s_indices[0 + channel], s_indices[lane_id * num_channels + channel]);
+            device_swap(s_maxes[0 + channel], s_maxes[lane_id * num_channels + channel]);
+        }
     }
     __syncthreads();
 
-    float block_max = s_maxes[0], block_sum = 0.0f;
-    if (warp_id == 0) {
-        my_sum = lane_id < THREADS_PER_BLOCK / 32 ? s_sums[lane_id] * __expf(-block_max + my_value): 0.0f;
-        block_sum = warp_reduce_sum(my_sum);
+    // second(loop): max out, next channel's max up to select new max.
+    float block_max = s_maxes[0];
+    for (int i = 0; ;) {
         if (threadIdx.x == 0) {
-	    // printf("%d: %f, %f\n", blockIdx.x, block_max, block_sum);
-            topk_indices[blockIdx.x * k + 0] = s_indices[0];  // [0][0]
-            topk_weights[blockIdx.x * k + 0] = __fdividef(1.0, block_sum);
-	}
-    }
-
-    for (int i = 1; i < k; ++i) {
+            float val = __expf(s_maxes[0] - block_max);
+            s_topk[i] = val;
+            s_topk_indices[i] = s_indices[0];
+            *s_block_sum += val;
+        }
+        if (++i >= k) {
+            break;
+        }
         if (warp_id == 0) {
-            if (lane_id + 1 < min(k, 32)) {
-                int tmp_indice = s_indices[lane_id + 1];
-                float tmp_value = s_maxes[lane_id + 1];
-		__syncwarp();
-                s_indices[lane_id] = tmp_indice;
-                s_maxes[lane_id] = tmp_value;
+            int tmp_indice = lane_id + 1 < num_channels ? s_indices[0 * num_channels + (lane_id + 1)] : -1;
+            float tmp_value = lane_id + 1 < num_channels ? s_maxes[0 * num_channels + (lane_id + 1)] : -FLT_MAX;
+            __syncwarp();
+            if (lane_id < num_channels) {
+                s_indices[0 * num_channels + lane_id] = tmp_indice;
+                s_maxes[0 * num_channels + lane_id] = tmp_value;
             }
         }
         __syncthreads();
-
-        my_value = lane_id * 32 + warp_id < E ? s_maxes[lane_id * min(k, 32) + warp_id] : -FLT_MAX;
-        warp_reduce_max_and_lane(my_value, max, max_lane_id);
-	// TODO(junhaozhang): 要跟最后一个换
-        if (lane_id * 32 + warp_id < E && max_lane_id == lane_id) {
-            device_swap(s_indices[lane_id * min(k, 32) + warp_id], s_indices[lane_id * min(k, 32) + 0]);
-            device_swap(s_maxes[lane_id * min(k, 32) + warp_id], s_maxes[lane_id * min(k, 32) + 0]);
+        for (int channel = warp_id; channel < num_channels; channel += WARPS_PER_BLOCK) {
+            my_value = lane_id < WARPS_PER_BLOCK ? s_maxes[lane_id * num_channels + channel] : -FLT_MAX;
+            warp_reduce_max_and_lane(my_value, max, max_lane_id);
+            if (max_lane_id == lane_id) {
+                device_swap(s_indices[0 + channel], s_indices[lane_id * num_channels + channel]);
+                device_swap(s_maxes[0 + channel], s_maxes[lane_id * num_channels + channel]);
+            }
         }
         __syncthreads();
-
-        if (threadIdx.x == 0) {
-            topk_indices[blockIdx.x * k + i] = s_indices[0];
-            topk_weights[blockIdx.x * k + i] = __fdividef(__expf(s_maxes[0] - block_max), block_sum);
-        }
+    }
+    if (threadIdx.x < k) {
+        // topk_weights[blockIdx.x * k + threadIdx.x] = __fdividef(s_topk[threadIdx.x], *s_block_sum);
+        topk_weights[blockIdx.x * k + threadIdx.x] = s_topk[threadIdx.x] / *s_block_sum;
+        topk_indices[blockIdx.x * k + threadIdx.x] = s_topk_indices[threadIdx.x];
     }
 }
 
@@ -159,5 +160,7 @@ __global__ void topk_gating(const float* logits, float* topk_weights, int* topk_
 extern "C" void solve(const float* logits, float* topk_weights, int* topk_indices, int M, int E,
                       int k) {
     // 一个threadblock负责一个token的softmax
-    topk_gating<<<M, THREADS_PER_BLOCK, (sizeof(float) + sizeof(int)) * THREADS_PER_BLOCK / 32 * min(k, 32) + sizeof(int) * THREADS_PER_BLOCK / 32>>>(logits, topk_weights, topk_indices, M, E, k);
+    const int num_channels = min(k, 32);
+    int smm_size = (sizeof(float) + sizeof(int)) * (WARPS_PER_BLOCK * num_channels + k) + sizeof(float);
+    topk_gating<<<M, THREADS_PER_BLOCK,  smm_size>>>(logits, topk_weights, topk_indices, M, E, k);
 }
