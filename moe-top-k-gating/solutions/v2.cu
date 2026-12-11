@@ -166,8 +166,8 @@ __global__ void topk_gating_specialized(const float* logits, float* topk_weights
     const int warp_id = threadIdx.x / 32, lane_id = get_lane_id();
     const int row = blockIdx.x * WARPS_PER_BLOCK + warp_id;
 
-    __shared__ float warp_topks[WARPS_PER_BLOCK][2 * MAX_E / 32];
-    __shared__ int warp_topk_indices[WARPS_PER_BLOCK][2 * MAX_E / 32];
+    __shared__ float warp_topks[WARPS_PER_BLOCK][2 * PERF_E / 32];
+    __shared__ int warp_topk_indices[WARPS_PER_BLOCK][2 * PERF_E / 32];
     for (int i = lane_id; i < (E + 31) / 32 * 32; i += 32) {
         float my_value = i < E ? logits[row * E + i] : -FLT_MAX;
 #pragma unroll
@@ -218,10 +218,10 @@ extern "C" void solve(const float* logits, float* topk_weights, int* topk_indice
                       int k) {
     // 一个threadblock负责一个token的softmax
     const int num_channels = min(k, 32);
-    int smm_size = (sizeof(float) + sizeof(int)) * (WARPS_PER_BLOCK * num_channels + k) + sizeof(float);
-    if (k == 2 && M == 1024) {
-        topk_gating_specialized<<<(M + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK, THREADS_PER_BLOCK,  smm_size>>>(logits, topk_weights, topk_indices, E);
+    if (k == 2 && M == 1024 && E <= PERF_E) {  // warp_topks is sized for E <= PERF_E
+        topk_gating_specialized<<<(M + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK, THREADS_PER_BLOCK>>>(logits, topk_weights, topk_indices, E);
     } else {
+        int smm_size = (sizeof(float) + sizeof(int)) * (WARPS_PER_BLOCK * num_channels + k) + sizeof(float);
         topk_gating_common<<<M, THREADS_PER_BLOCK,  smm_size>>>(logits, topk_weights, topk_indices, E, k);
     }
 }
