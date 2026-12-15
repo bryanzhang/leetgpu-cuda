@@ -116,7 +116,6 @@ __global__ void softmax_kernel(float* logits, int M, int N) {
     }
     float inv_sum = __fdividef(1.0f, sum);
 
-    // TODO: 针对N=256，用寄存器存放值避免再读取一次
 #pragma unroll
     for (int i = 0; i < (NN + 127) / 128; ++i) {
         int tail = NN - 4 * lane_id - 4 * 32 * i;
