@@ -38,6 +38,41 @@ __forceinline__ __device__ int get_lane_id() {
     return lane_id;
 }
 
+__global__ void softmax_kernel_for_perf(float* logits) {
+    // 一个warp处理一行, perf一个wave内执行完
+    int warp_id = threadIdx.x / 32, lane_id = get_lane_id();
+    int row = blockIdx.x * WARPS_PER_BLOCK + warp_id;
+    if (row >= 512) {
+        return;
+    }
+
+    // reduce出max和sum.
+    float4 vs[2];
+    vs[0] = *(float4*)&logits[row * 256 + 4 * lane_id];
+    vs[1] = *(float4*)&logits[row * 256 + 4 * lane_id + 128];
+#pragma unroll
+    // 只做一轮warp reduce，减少同步
+    float max = ((float*)vs)[0];
+    float sum = 1.0f;
+#pragma unroll
+    for (int i = 1; i < 8; ++i) {
+        float x = ((float*)vs)[i];
+        float m = fmaxf(max, x);
+        sum = sum * __expf(max - m) + __expf(x - m);
+        max = m;
+    }
+    float m = warp_reduce_max(max);
+    sum = warp_reduce_sum(sum * __expf(max - m));
+    float inv_sum = __fdividef(1.0f, sum);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        float& x = ((float*)vs)[i];
+        x = __expf(x - m) * inv_sum;
+    }
+    *(float4*)&logits[row * 256 + 4 * lane_id] = vs[0];
+    *(float4*)&logits[row * 256 + 4 * lane_id + 128] = vs[1];
+}
+
 template <int STATIC_M = -1, int STATIC_N = -1>
 __global__ void softmax_kernel(float* logits, int M, int N) {
     // 一个warp处理一行, perf一个wave内执行完
@@ -65,6 +100,8 @@ __global__ void softmax_kernel(float* logits, int M, int N) {
                 ((float*)&v)[j] = -FLT_MAX;
             }
         }
+
+
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             float my_value = ((float*)&v)[j] != -FLT_MAX ? ((float*)&v)[j] : -FLT_MAX;
@@ -121,7 +158,7 @@ void cublas_solve(const float* Q, const float* K, const float* V, float* output,
     float one = 1.0f, zero = 0.0f, scale = 1.0f / sqrt(d);
     cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, d, &scale, K, d, Q, d, &zero, d_C, N);
     if (M == 512 && N == 256) {
-        softmax_kernel<512, 256><<<(M + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK, THREADS_PER_BLOCK>>>(d_C, M, N);
+        softmax_kernel_for_perf<<<(M + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK, THREADS_PER_BLOCK>>>(d_C);
     } else {
         softmax_kernel<<<(M + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK, THREADS_PER_BLOCK>>>(d_C, M, N);
     }
