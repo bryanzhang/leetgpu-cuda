@@ -1,0 +1,124 @@
+#include <cuda_runtime.h>
+#include <cublas_v2.h>
+#include <cfloat>
+#include <cmath>
+
+const int THREADS_PER_BLOCK = 256;
+const int WARPS_PER_BLOCK = THREADS_PER_BLOCK / 32;
+
+// Maps a float to an int whose signed order matches the float order (NaN excluded): non-negative
+// floats keep their bits; negative floats get their 31 low bits flipped, so a larger magnitude
+// becomes a smaller int. The mapping is its own inverse.
+__device__ __forceinline__ int float_to_ordered_int(float f) {
+    int i = __float_as_int(f);
+    return i ^ ((i >> 31) & 0x7fffffff);
+}
+
+__device__ __forceinline__ float ordered_int_to_float(int i) {
+    return __int_as_float(i ^ ((i >> 31) & 0x7fffffff));
+}
+
+// __reduce_max_sync (sm_80+, a single REDUX instruction) only takes integers.
+__inline__ __device__ float warp_reduce_max(float my_max) {
+    return ordered_int_to_float(__reduce_max_sync(0xffffffff, float_to_ordered_int(my_max)));
+}
+
+__inline__ __device__ float warp_reduce_sum(float my_sum) {
+    my_sum += __shfl_xor_sync(0xffffffff, my_sum, 16);
+    my_sum += __shfl_xor_sync(0xffffffff, my_sum, 8);
+    my_sum += __shfl_xor_sync(0xffffffff, my_sum, 4);
+    my_sum += __shfl_xor_sync(0xffffffff, my_sum, 2);
+    my_sum += __shfl_xor_sync(0xffffffff, my_sum, 1);
+    return my_sum;
+}
+
+__global__ void softmax_kernel(float* logits, int M, int N) {
+    // 一个warp处理一行, perf一个wave内执行完
+    int warp_id = threadIdx.x / 32, lane_id = threadIdx.x % 32;
+    int row = blockIdx.x * WARPS_PER_BLOCK + warp_id;
+    if (row >= M) {
+        return;
+    }
+
+    // reduce出max和sum.
+    float sum = 0.0f, max = -FLT_MAX;
+    for (int i = 0; i < (N + 127) / 128; ++i) {
+        float4 v;
+        int tail = N - 4 * lane_id - 4 * 32 * i;
+        if ((N % 4) == 0 && tail >= 4) {
+            v = *(float4*)&logits[row * N + 4 * lane_id + 4 * 32 * i];
+        } else {
+            for (int j = 0; j < tail; ++j) {
+                ((float*)&v)[j] = logits[row * N + 4 * lane_id + 4 * 32 * i + j];
+            }
+            for (int j = (tail > 0 ? tail : 0); j < 4; ++j) {
+                ((float*)&v)[j] = -FLT_MAX;
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float my_value = ((float*)&v)[j] != -FLT_MAX ? ((float*)&v)[j] : -FLT_MAX;
+            float local_max = warp_reduce_max(my_value);
+            float old_max = max;
+            max = fmaxf(max, local_max);
+            sum *= (old_max != -FLT_MAX ? __expf(old_max - max) : 0.0f);
+            float exp_val = my_value != -FLT_MAX ? __expf(my_value - max) : 0.0f;
+            float local_sum = warp_reduce_sum(exp_val);
+            sum += local_sum;
+        }
+    }
+    float inv_sum = (lane_id == 0 ? __fdividef(1.0f, sum) : 0.0f);
+    // max = __shfl_sync(0xffffffff, max, 0);
+    // inv_sum = __shfl_sync(0xffffffff, inv_sum, 0);
+
+    // TODO: 针对N=256，用寄存器存放值避免再读取一次
+    for (int i = 0; i < (N + 127) / 128; ++i) {
+        int tail = N - 4 * lane_id - 4 * 32 * i;
+        if ((N % 4) == 0 && tail >= 4) {
+            float4 v;
+            v = *(float4*)&logits[row * N + 4 * lane_id + 4 * 32 * i];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float& value = ((float*)(&v))[j];
+                value = __expf(value - max) * inv_sum;
+            }
+            *(float4*)&logits[row * N + 4 * lane_id + 4 * 32 * i] = v;
+        } else {
+            for (int j = 0; j < tail; ++j) {
+                float& value = logits[row * N + 4 * lane_id + 4 * 32 * i + j];
+                value = __expf(value - max) * inv_sum;
+            }
+        }
+    }
+}
+
+void cublas_solve(const float* Q, const float* K, const float* V, float* output, int M, int N, int d) {
+    static float* d_C = nullptr;
+    static size_t cap = 0;
+    const size_t need = size_t(M) * N;
+    if (need > cap) {
+        cudaFree(d_C);
+       	cudaMalloc(&d_C, need * sizeof(float));
+       	cap = need;
+    }
+    if (d_C == nullptr) {
+	cudaMalloc((void**)&d_C, M * N * sizeof(float));
+    }
+    static cublasHandle_t handle = nullptr;
+    if (handle == nullptr) {
+	cublasCreate(&handle);
+    }
+
+    float one = 1.0f, zero = 0.0f, scale = 1.0f / sqrt(d);
+    cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, d, &scale, K, d, Q, d, &zero, d_C, N);
+    softmax_kernel<<<(M + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK, THREADS_PER_BLOCK>>>(d_C, M, N);
+    cublasSgemm(handle, CUBLAS_OP_N, CUBLAS_OP_N, d, M, N, &one, V, d, d_C, N, &zero, output, d);
+    // cudaFree(d_C);
+    // cublasDestroy(handle);
+}
+
+// Q, K, V, output are device pointers
+extern "C" void solve(const float* Q, const float* K, const float* V, float* output, int M, int N,
+                      int d) {
+    cublas_solve(Q, K, V, output, M, N, d);
+}

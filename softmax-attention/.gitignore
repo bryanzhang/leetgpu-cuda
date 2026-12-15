@@ -1,0 +1,5 @@
+build/
+results/
+*.swp
+*.swo
+*/build
