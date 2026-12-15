@@ -32,24 +32,34 @@ __inline__ __device__ float warp_reduce_sum(float my_sum) {
     return my_sum;
 }
 
+__forceinline__ __device__ int get_lane_id() {
+    int lane_id;
+    asm volatile("mov.s32 %0, %laneid;" : "=r"(lane_id));
+    return lane_id;
+}
+
+template <int STATIC_M = -1, int STATIC_N = -1>
 __global__ void softmax_kernel(float* logits, int M, int N) {
     // 一个warp处理一行, perf一个wave内执行完
-    int warp_id = threadIdx.x / 32, lane_id = threadIdx.x % 32;
+    const int MM = STATIC_M > 0 ? STATIC_M : M;
+    const int NN = STATIC_N > 0 ? STATIC_N : N;
+    int warp_id = threadIdx.x / 32, lane_id = get_lane_id();
     int row = blockIdx.x * WARPS_PER_BLOCK + warp_id;
-    if (row >= M) {
+    if (row >= MM) {
         return;
     }
 
     // reduce出max和sum.
     float sum = 0.0f, max = -FLT_MAX;
-    for (int i = 0; i < (N + 127) / 128; ++i) {
+#pragma unroll
+    for (int i = 0; i < (NN + 127) / 128; ++i) {
         float4 v;
-        int tail = N - 4 * lane_id - 4 * 32 * i;
-        if ((N % 4) == 0 && tail >= 4) {
-            v = *(float4*)&logits[row * N + 4 * lane_id + 4 * 32 * i];
+        int tail = NN - 4 * lane_id - 4 * 32 * i;
+        if ((MM == 512 && NN == 256) || ((NN & 0x3) == 0 && tail >= 4)) {
+            v = *(float4*)&logits[row * NN + 4 * lane_id + 4 * 32 * i];
         } else {
             for (int j = 0; j < tail; ++j) {
-                ((float*)&v)[j] = logits[row * N + 4 * lane_id + 4 * 32 * i + j];
+                ((float*)&v)[j] = logits[row * NN + 4 * lane_id + 4 * 32 * i + j];
             }
             for (int j = (tail > 0 ? tail : 0); j < 4; ++j) {
                 ((float*)&v)[j] = -FLT_MAX;
@@ -67,25 +77,24 @@ __global__ void softmax_kernel(float* logits, int M, int N) {
             sum += local_sum;
         }
     }
-    float inv_sum = (lane_id == 0 ? __fdividef(1.0f, sum) : 0.0f);
-    // max = __shfl_sync(0xffffffff, max, 0);
-    // inv_sum = __shfl_sync(0xffffffff, inv_sum, 0);
+    float inv_sum = __fdividef(1.0f, sum);
 
     // TODO: 针对N=256，用寄存器存放值避免再读取一次
-    for (int i = 0; i < (N + 127) / 128; ++i) {
-        int tail = N - 4 * lane_id - 4 * 32 * i;
-        if ((N % 4) == 0 && tail >= 4) {
+#pragma unroll
+    for (int i = 0; i < (NN + 127) / 128; ++i) {
+        int tail = NN - 4 * lane_id - 4 * 32 * i;
+        if ((MM == 512 && NN == 256) && ((NN & 0x3) == 0 && tail >= 4)) {
             float4 v;
-            v = *(float4*)&logits[row * N + 4 * lane_id + 4 * 32 * i];
+            v = *(float4*)&logits[row * NN + 4 * lane_id + 4 * 32 * i];
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 float& value = ((float*)(&v))[j];
                 value = __expf(value - max) * inv_sum;
             }
-            *(float4*)&logits[row * N + 4 * lane_id + 4 * 32 * i] = v;
+            *(float4*)&logits[row * NN + 4 * lane_id + 4 * 32 * i] = v;
         } else {
             for (int j = 0; j < tail; ++j) {
-                float& value = logits[row * N + 4 * lane_id + 4 * 32 * i + j];
+                float& value = logits[row * NN + 4 * lane_id + 4 * 32 * i + j];
                 value = __expf(value - max) * inv_sum;
             }
         }
@@ -111,7 +120,11 @@ void cublas_solve(const float* Q, const float* K, const float* V, float* output,
 
     float one = 1.0f, zero = 0.0f, scale = 1.0f / sqrt(d);
     cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, d, &scale, K, d, Q, d, &zero, d_C, N);
-    softmax_kernel<<<(M + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK, THREADS_PER_BLOCK>>>(d_C, M, N);
+    if (M == 512 && N == 256) {
+        softmax_kernel<512, 256><<<(M + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK, THREADS_PER_BLOCK>>>(d_C, M, N);
+    } else {
+        softmax_kernel<<<(M + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK, THREADS_PER_BLOCK>>>(d_C, M, N);
+    }
     cublasSgemm(handle, CUBLAS_OP_N, CUBLAS_OP_N, d, M, N, &one, V, d, d_C, N, &zero, output, d);
     // cudaFree(d_C);
     // cublasDestroy(handle);
