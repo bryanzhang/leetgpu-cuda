@@ -199,13 +199,14 @@ const int M_FOR_PERF = 512;
 const int D_FOR_PERF = 128;
 const int N_FOR_PERF = 256;
 
+// TODO: 尝试改为8(y)*16(x),增加block数.
 const int THREADS_XY = 16;  // D_FOR_PERF必须被4 * THREADS_XY整除!
-const int TILE_M = THREADS_XY * 4;  // 64, 必须是4 * THREADS_XY的倍数，且必须是WARPS_PER_THREADS的倍数.
-const int TILE_N = THREADS_XY * 4;  // 64, 必须是4 * THREADS_XY的倍数, 且必须是32的倍数
-const int TILE_D = THREADS_XY * 4;  // 64, 必须是4 * THREADS_XY的倍数.
+const int TILE_M = THREADS_XY;  // 16, 必须是THREADS_XY的倍数，且必须是WARPS_PER_THREADS的倍数.
+const int TILE_N = THREADS_XY;  // 32, 必须是THREADS_XY的倍数, 且必须是32的倍数
+const int TILE_D = THREADS_XY;  // 16, 必须是THREADS_XY的倍数.
 
 const int THREADS_PER_BLOCK = THREADS_XY * THREADS_XY;
-const int WARPS_PER_THREADS = THREADS_PER_BLOCK / 32;
+const int WARPS_PER_THREADS = THREADS_PER_BLOCK / 32;  // 需要被
 
 __device__ __forceinline__ float max_float4(float4 v)
 {
@@ -213,11 +214,11 @@ __device__ __forceinline__ float max_float4(float4 v)
                  fmaxf(v.z, v.w));
 }
 
-__device__ __forceinline__ void mul_scalar_float4(float4& f4, float factor) {
-    f4.x *= factor;
-    f4.y *= factor;
-    f4.z *= factor;
-    f4.w *= factor;
+__device__ __forceinline__ void mul_scalar_float4(float4& f4, float max, float factor) {
+    f4.x = __expf(f4.x - max) * factor;
+    f4.y = __expf(f4.y - max) * factor;
+    f4.z = __expf(f4.z - max) * factor;
+    f4.w = __expf(f4.w - max) * factor;
 }
 
 __device__ __forceinline__ float sum_expf_float4(float4 f4, float max_value) {
@@ -228,154 +229,115 @@ __device__ __forceinline__ float sum_expf_float4(float4 f4, float max_value) {
 __global__ void fused_softmax_attention(const float* Q, const float* K, const float* V, float* output) {
     __shared__ float qsub[TILE_M][D_FOR_PERF];
     __shared__ float ksub[TILE_N][D_FOR_PERF];
-    __shared__ float vsub[D_FOR_PERF][TILE_N];
-    __shared__ float smsub[TILE_M][TILE_N];  // softmax sub matrix
+    __shared__ float vsub[TILE_D][N_FOR_PERF];  // TODO: ksub,vsub使用同一块shared memory
+    __shared__ float smsub[TILE_M][N_FOR_PERF];  // softmax sub matrix
 
-    int tid = threadIdx.y * blockDim.x + threadIdx.x;
-    int warp_id = tid / 32, lane_id = get_lane_id();
+    unsigned int tid = threadIdx.y * blockDim.x + threadIdx.x;
+    int warp_id = tid / 32, lane_id = (tid % 32);
 
     // load qsub, 不转置.
 #pragma unroll
     for (int i = 0; i < (D_FOR_PERF / (4 * THREADS_XY)); ++i) {
 #pragma unroll
         for (int j = 0; j < TILE_M / THREADS_XY; ++j) {
-            float4 f4 = *(float4*)&Q[(blockIdx.x + j * THREADS_XY + threadIdx.y) * D_FOR_PERF + i * 4 * THREADS_XY + 4 * threadIdx.x];
+            float4 f4 = *(float4*)&Q[(blockIdx.x * TILE_M + j * THREADS_XY + threadIdx.y) * D_FOR_PERF + i * 4 * THREADS_XY + 4 * threadIdx.x];
             *(float4*)&qsub[j * THREADS_XY + threadIdx.y][i * 4 * THREADS_XY + 4 * threadIdx.x] = f4;
-            // TODO: reduce bank-conflicts.
-            vsub[i * 4 * THREADS_XY + 4 * threadIdx.x][j * THREADS_XY + threadIdx.y] = f4.x;
-            vsub[i * 4 * THREADS_XY + 4 * threadIdx.x][j * THREADS_XY + threadIdx.y] = f4.y;
-            vsub[i * 4 * THREADS_XY + 4 * threadIdx.x][j * THREADS_XY + threadIdx.y] = f4.z;
-            vsub[i * 4 * THREADS_XY + 4 * threadIdx.x][j * THREADS_XY + threadIdx.y] = f4.w;
         }
     }
 
 // #pragma unroll
     for (int i = 0; i < N_FOR_PERF / TILE_N; ++i) {
         // TODO: cp.commit
-        // load ksub，不转置; load vsub, 转置
+        // load ksub，不转置
 #pragma unroll
         for (int j = 0; j < TILE_N / THREADS_XY; ++j) {
 #pragma unroll
-            for (int k = 0; k < TILE_D / (4 * THREADS_XY); ++k) {
-                float4 f4 = *(float4*)&K[(i * TILE_N + j * THREADS_XY) * TILE_N + k * 4 * THREADS_XY + 4 * threadIdx.x];
-                *(float4*)&ksub[j * THREADS_XY + threadIdx.y][k * 4 * THREADS_XY + 4 * threadIdx.x] = f4;
-                f4 = *(float4*)&V[(i * TILE_N + j * THREADS_XY) * TILE_N + k * 4 * THREADS_XY + 4 * threadIdx.x];
-                
+            for (int k = 0; k < D_FOR_PERF / THREADS_XY; ++k) {
+		// TODO:看是否有办法仍然用加载float4的指令
+                float f = K[(i * TILE_N + j * THREADS_XY + threadIdx.y) * D_FOR_PERF + k * THREADS_XY + threadIdx.x];
+                ksub[j * THREADS_XY + threadIdx.y][k * THREADS_XY + threadIdx.x] = f;
             }
         }
         __syncthreads();
 
         // 计算logits
 #pragma unroll
-        for (int j = 0; j < TILE_M / (4 * THREADS_XY); ++j) {
+        for (int j = 0; j < TILE_M / THREADS_XY; ++j) {
 #pragma unroll
-            for (int k = 0; k < TILE_N / (4 * THREADS_XY); ++j) {
-                float4 sums[4] = {};
+            for (int k = 0; k < TILE_N / THREADS_XY; ++k) {
+                float sum = 0.0f;
 #pragma unroll
                 for (int m = 0; m < D_FOR_PERF / 4; ++m) {
-                    float4 qstripe[4], kstripe[4];
-#pragma unroll
-                    for (int l = 0; l < 4; ++l) {
-                        qstripe[l] = *(float4*)&qsub[j * 4 * THREADS_XY + 4 * threadIdx.y + l][4 * m];
-                        // TODO: reduce bank-conflicts.
-                        kstripe[l] = *(float4*)&ksub[k * 4 * THREADS_XY + 4 * threadIdx.x + l][4 * m];
-                    }
-#pragma unroll
-                    for (int l = 0; l < 4; ++l) {
-                        // NOTE: 查看ptx代码是否做了向量化乘法加速？
-                        sums[l].x += qstripe[l].x * kstripe[0].x;  // [l][0]
-                        sums[l].x += qstripe[l].y * kstripe[0].y;
-                        sums[l].x += qstripe[l].z * kstripe[0].z;
-                        sums[l].x += qstripe[l].w * kstripe[0].w;
-
-                        sums[l].y += qstripe[l].x * kstripe[1].x;  // [l][1]
-                        sums[l].y += qstripe[l].y * kstripe[1].y;
-                        sums[l].y += qstripe[l].z * kstripe[1].z;
-                        sums[l].y += qstripe[l].w * kstripe[1].w;
-
-                        sums[l].z += qstripe[l].x * kstripe[2].x;  // [l][2]
-                        sums[l].z += qstripe[l].y * kstripe[2].y;
-                        sums[l].z += qstripe[l].z * kstripe[2].z;
-                        sums[l].z += qstripe[l].w * kstripe[2].w;
-
-                        sums[l].w += qstripe[l].x * kstripe[3].x;  // [l][3]
-                        sums[l].w += qstripe[l].y * kstripe[3].y;
-                        sums[l].w += qstripe[l].z * kstripe[3].z;
-                        sums[l].w += qstripe[l].w * kstripe[3].w;
-                    }
+                    float4 qstripe, kstripe;
+                    qstripe = *(float4*)&qsub[j * THREADS_XY + threadIdx.y][4 * m];
+                    // TODO: reduce bank-conflicts.
+                    kstripe = *(float4*)&ksub[k * THREADS_XY + threadIdx.x][4 * m];
+                    // NOTE: 查看ptx代码是否做了向量化乘法加速？
+                    sum += qstripe.x * kstripe.x; 
+                    sum += qstripe.y * kstripe.y;
+                    sum += qstripe.z * kstripe.z;
+                    sum += qstripe.w * kstripe.w;
                 }
-#pragma unroll
-                for (int l = 0; l < 4; ++l) {
-                    *(float4*)&smsub[j * 4 * THREADS_XY + 4 * threadIdx.y + l][k * 4 * THREADS_XY + 4 * threadIdx.x] = sums[l];
-                }
+                smsub[j * THREADS_XY + threadIdx.y][i * TILE_N + k * THREADS_XY + threadIdx.x] = sum * rsqrtf(float(D_FOR_PERF));
             }
         }
         __syncthreads();
+    }
 
-        // standard softmax.
-        // reduce出max和sum, 一个warp处理一行.
+    // standard softmax.
+    // reduce出max和sum, 一个warp处理一行.
 #pragma unroll
-        for (int j = 0; j < M_FOR_PERF / WARPS_PER_THREADS; ++j) {
-            float4 f4[2];
-            f4[0] = *(float4*)&smsub[j * WARPS_PER_THREADS + warp_id][4 * lane_id];
-            f4[1] = *(float4*)&smsub[j * WARPS_PER_THREADS + warp_id][128 + 4 * lane_id];
-            float lane_max = fmaxf(max_float4(f4[0]), max_float4(f4[1]));
-            float max = warp_reduce_max(lane_max);
-            float lane_sum = sum_expf_float4(f4[0], max) + sum_expf_float4(f4[1], max);
-            float inverse_sum = __fdividef(1.0f, warp_reduce_sum(lane_sum));
-            mul_scalar_float4(f4[0], inverse_sum);
-            mul_scalar_float4(f4[1], inverse_sum);
-            *(float4*)&smsub[j * WARPS_PER_THREADS + warp_id][4 * lane_id] = f4[0];
-            *(float4*)&smsub[j * WARPS_PER_THREADS + warp_id][128 + 4 * lane_id] = f4[1];
+    for (int j = 0; j < TILE_M / WARPS_PER_THREADS; ++j) {
+        float4 f4[2];
+        f4[0] = *(float4*)&smsub[j * WARPS_PER_THREADS + warp_id][4 * lane_id];
+        f4[1] = *(float4*)&smsub[j * WARPS_PER_THREADS + warp_id][128 + 4 * lane_id];
+        float lane_max = fmaxf(max_float4(f4[0]), max_float4(f4[1]));
+        float max = warp_reduce_max(lane_max);
+        float lane_sum = sum_expf_float4(f4[0], max) + sum_expf_float4(f4[1], max);
+        float inverse_sum = __fdividef(1.0f, warp_reduce_sum(lane_sum));
+        mul_scalar_float4(f4[0], max, inverse_sum);
+        mul_scalar_float4(f4[1], max, inverse_sum);
+        *(float4*)&smsub[j * WARPS_PER_THREADS + warp_id][4 * lane_id] = f4[0];
+        *(float4*)&smsub[j * WARPS_PER_THREADS + warp_id][128 + 4 * lane_id] = f4[1];
+    }
+    __syncthreads();
+
+// #pragma unroll
+    for (int i = 0; i < D_FOR_PERF / TILE_D; ++i) {
+	// load tile v,转置
+#pragma unroll
+        for (int j = 0; j < N_FOR_PERF / THREADS_XY; ++j) {
+#pragma unroll
+            for (int k = 0; k < TILE_D / THREADS_XY; ++k) {
+		// TODO:看是否有办法仍然用加载float4的指令
+                float f = V[(j * THREADS_XY + threadIdx.y) * D_FOR_PERF + i * TILE_D + k * THREADS_XY + threadIdx.x];
+                // TODO: reduce bank-conflicts.
+                vsub[k * THREADS_XY + threadIdx.x][j * THREADS_XY + threadIdx.y] = f;
+            }
         }
         __syncthreads();
 
         // 分块计算softmax * vsub，并直接写入output.
 #pragma unroll
-        for (int j = 0; j < TILE_M / (4 * THREADS_XY); ++j) {
+        for (int j = 0; j < TILE_M / THREADS_XY; ++j) {
 #pragma unroll
-            for (int k = 0; k < TILE_D / (4 * THREADS_XY); ++k) {
-                float4 sums[4] = {};
+            for (int k = 0; k < TILE_D / THREADS_XY; ++k) {
+		float sum = 0.0f;
 #pragma unroll
-                for (int l = 0; l < TILE_N / 4; ++l) {
-                    float4 smstripe[4], vstripe[4];
-#pragma unroll
-                    for (int m = 0; m < 4; ++m) {
-                        smstripe[m] = *(float4*)&smsub[j * 4 * THREADS_XY + 4 * threadIdx.y][4 * m];
-                        // TODO: reduce bank-conflicts.
-                        vstripe[m] = *(float4*)&vsub[k * 4 * THREADS_XY + 4 * threadIdx.x][4 * m];
-                    }
-
-#pragma unroll
-                    for (int m = 0; m < 4; ++m) {
-                        sums[m].x += smstripe[0].x * vstripe[0].x;  // [m][0]
-                        sums[m].x += smstripe[0].y * vstripe[0].y;
-                        sums[m].x += smstripe[0].z * vstripe[0].z;
-                        sums[m].x += smstripe[0].w * vstripe[0].w;
-
-                        sums[m].y += smstripe[0].x * vstripe[1].x;  // [m][1]
-                        sums[m].y += smstripe[0].y * vstripe[1].y;
-                        sums[m].y += smstripe[0].z * vstripe[1].z;
-                        sums[m].y += smstripe[0].w * vstripe[1].w;
-
-                        sums[m].z += smstripe[0].x * vstripe[2].x;  // [m][2]
-                        sums[m].z += smstripe[0].y * vstripe[2].y;
-                        sums[m].z += smstripe[0].z * vstripe[2].z;
-                        sums[m].z += smstripe[0].w * vstripe[2].w;
-
-                        sums[m].w += smstripe[0].x * vstripe[3].x;  // [m][3]
-                        sums[m].w += smstripe[0].y * vstripe[3].y;
-                        sums[m].w += smstripe[0].z * vstripe[3].z;
-                        sums[m].w += smstripe[0].w * vstripe[3].w;
-                    }
+                for (int l = 0; l < N_FOR_PERF / 4; ++l) {
+                    float4 smstripe, vstripe;
+                    smstripe = *(float4*)&smsub[j * THREADS_XY + threadIdx.y][4 * l];
+                    // TODO: reduce bank-conflicts.
+                    vstripe = *(float4*)&vsub[k * THREADS_XY + threadIdx.x][4 * l];
+                    sum += smstripe.x * vstripe.x;
+                    sum += smstripe.y * vstripe.y;
+                    sum += smstripe.z * vstripe.z;
+                    sum += smstripe.w * vstripe.w;
                 }
-
-#pragma unroll
-                for (int l = 0; l < 4; ++l) {
-                    *(float4*)&output[(blockIdx.x * TILE_M + j * 4 * THREADS_XY + 4 * threadIdx.y + l) * TILE_D + k * 4 * THREADS_XY + 4 * threadIdx.x] = sums[l];
-                }
+                output[(blockIdx.x * TILE_M + j * THREADS_XY + threadIdx.y) * D_FOR_PERF + i * TILE_D + k * THREADS_XY + threadIdx.x] = sum;
             }
         }
+	__syncthreads();
     }
 }
 

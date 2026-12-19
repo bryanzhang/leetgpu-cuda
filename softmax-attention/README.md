@@ -15,6 +15,37 @@ judge, for iterating without using the daily submission limit.
 Put each version of your code in `solutions/`. `submit.sh` also saves its output to
 `results/<name>-<timestamp>.txt`.
 
+## Debug the performance shape with position-coded values
+
+```bash
+./submit.sh solutions/v2.cu position
+./debug.sh solutions/v2.cu position racecheck
+./submit.sh solutions/v1.cu position   # baseline
+```
+
+`position` runs a single solve with M=512, N=256 and d=128, so it reaches
+the fused branch without the warmup or timing loop. The normal `perf` input is unchanged.
+The report shows got/expected at tile boundaries and counts wrong values and NaNs in
+each 16-column group. A NaN can mean a missing store because output starts as NaN.
+
+All indices are zero-based. Key row j carries `V[j,c] = 1024*j + c`. For column c,
+let b = c / 16 (integer division), w = 1 + c % 16, and s(r) be +1 if bit b of r
+is set and -1 otherwise. Use R = 3 for i < 256 and R = 7 otherwise.
+
+```text
+Q[i,c] = s(i) * sqrt(128) * log(R) / (32*w)
+K[j,c] = s(j) * w
+output[i,c] = 65280 + 512*i + c            for i < 256
+              32640 + 768*(i-256) + c      otherwise
+```
+
+Each matching bit adds log(R) to the scaled score relative to a mismatch.
+The most likely key is i % 256. All keys contribute, with each bit independently
+flipped at probability p = 1/(1+R). The expected key index is
+`255*p + (1-2*p)*(i%256)`, giving the integer outputs above in exact arithmetic.
+The harness checks the FP64 CPU reference and requires the GPU result to round to
+the same integer. This catches a shift of one column even at large magnitudes.
+
 ## What matches LeetGPU
 
 Taken from the challenge definition (`challenges/medium/6_softmax_attention/challenge.py` in

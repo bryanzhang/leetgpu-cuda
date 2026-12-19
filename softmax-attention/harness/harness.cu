@@ -18,7 +18,7 @@
 //     score or an output into inf or NaN. Reads into a neighbouring row stay inside the buffer and are not caught here.
 //   - output has 255 sentinel words before and after it, checked after every call.
 //
-// Usage: harness example | functional | perf | submit | extra
+// Usage: harness example | functional | perf | submit | extra | position
 
 #include <cuda_runtime.h>
 
@@ -90,6 +90,34 @@ Test random_test(const char* name, int M, int N, int d, float lo, float hi, uint
 Test example_test() {
     return make("example", 2, 3, 4, {1, 0, 0, 0, 0, 1, 0, 0}, {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0},
                 {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12});
+}
+
+// Same dispatch as perf, but every output has its own integer address tag.
+// Each group of 16 columns encodes one bit of the row. The reciprocal ramps
+// cancel in QK^T, so matching that bit multiplies its softmax odds by 3 or 7.
+Test position_test() {
+    static_assert(kPerfM == 512 && kPerfN == 256 && kPerfD == 128, "position encoding assumes 8 bits");
+    Test t = make("position", kPerfM, kPerfN, kPerfD, std::vector<float>(kPerfM * kPerfD),
+                  std::vector<float>(kPerfN * kPerfD), std::vector<float>(kPerfN * kPerfD));
+    for (int i = 0; i < t.M; ++i) {
+        const double gain = std::sqrt(double(t.d)) * std::log(i < 256 ? 3.0 : 7.0) / 32;
+        for (int c = 0; c < t.d; ++c) {
+            const int sign = ((i >> (c / 16)) & 1) ? 1 : -1;
+            const int ramp = 1 + c % 16;
+            t.Q[i * t.d + c] = float(sign * gain / ramp);
+            if (i < t.N) {
+                t.K[i * t.d + c] = float(sign * ramp);
+                t.V[i * t.d + c] = float(1024 * i + c);
+            }
+        }
+    }
+    return t;
+}
+
+// For r = i % 256, each bit of the sampled key differs from r independently
+// with probability p = 1/4 or 1/8. E[key] = 255*p + (1-2*p)*r.
+int position_tag(int i, int c) {
+    return (i < 256 ? 65280 + 512 * i : 32640 + 768 * (i - 256)) + c;
 }
 
 std::vector<Test> functional_tests() {
@@ -305,8 +333,8 @@ bool report(const Test& t, const std::vector<float>& got, const std::vector<floa
         std::printf("  %zu NaN outputs: never written (output is set to NaN before each call), exp() overflowing\n"
                     "  (subtract the row max first)%s.\n",
                     c.nan_count,
-                    g_guards ? ", or a value read from outside Q, K or V (+inf guard; ./debug.sh <solution.cu> "
-                               "functional finds the line)"
+                    g_guards ? ", or a value read from outside Q, K or V (+inf guard; retry ./debug.sh "
+                               "<solution.cu> <same mode> memcheck)"
                              : "");
     }
     return ok;
@@ -327,6 +355,49 @@ bool run_test(const Test& t, bool verbose) {
         print_rows("expected", ref.data(), t.M, t.d);
     }
     return ok;
+}
+
+// Just one solve() call, also suitable for device printf and compute-sanitizer.
+bool run_position() {
+    const Test t = position_test();
+    const auto ref = reference(t);
+    for (int i = 0; i < t.M; ++i)
+        for (int c = 0; c < t.d; ++c)
+            if (!(std::fabs(ref[i * t.d + c] - position_tag(i, c)) < 0.5f)) {
+                std::fprintf(stderr, "Position encoding disagrees with CPU reference at [%d,%d]\n", i, c);
+                return false;
+            }
+    std::printf("Position: peak key = row %% 256, V[key,c] = 1024*key+c. One solve, no timing.\n");
+    DeviceBuffers b(t);
+    b.poison_output();
+    if (!call_solve(b)) return false;
+    const auto got = b.out.read();
+    const bool ok = report(t, got, ref);
+    // Relative tolerances alone can hide a one-column shift for these large values.
+    int bad[8] = {}, nan[8] = {}, total = 0;
+    for (int i = 0; i < t.M; ++i) {
+        for (int c = 0; c < t.d; ++c) {
+            const float x = got[i * t.d + c];
+            if (std::isnan(x)) ++nan[c / 16];
+            if (!(std::fabs(x - position_tag(i, c)) < 0.5f)) {
+                if (total++ == 0)
+                    std::printf("First wrong tag: out[%d,%d] got=%.9g expected=%d\n", i, c, x, position_tag(i, c));
+                ++bad[c / 16];
+            }
+        }
+    }
+    std::printf("%s  position tags: %d/%d wrong (absolute error must be < 0.5)\n",
+                total ? "FAIL" : "PASS", total, t.M * t.d);
+    for (int k = 0; k < 8; ++k)
+        std::printf("  cols %3d..%3d: wrong %4d/%d  NaN %4d\n", 16*k, 16*k+15, bad[k], 16*t.M, nan[k]);
+    std::printf("Samples: got/expected (zero-based)\n");
+    for (int i : {0, 1, 15, 16, 255, 256, 511}) {
+        std::printf("  row %3d:", i);
+        for (int c : {0, 15, 16, 64, 127})
+            std::printf("  [%d] %.9g/%d", c, got[i * t.d + c], position_tag(i, c));
+        std::printf("\n");
+    }
+    return ok && total == 0;
 }
 
 struct GpuInfo {
@@ -614,6 +685,7 @@ int main(int argc, char** argv) {
     print_gpu();
     if (!g_guards) std::printf("Out-of-bounds guards off (HARNESS_GUARDS=0)\n");
     if (mode == "example") return run_test(example_test(), true) ? 0 : 1;
+    if (mode == "position") return run_position() ? 0 : 1;
     if (mode == "extra") {
         std::printf("Extra tests (not run by LeetGPU): larger and odd shapes within the constraints\n");
         return run_all("Extra tests", extra_tests()) ? 0 : 1;

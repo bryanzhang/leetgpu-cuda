@@ -1,22 +1,24 @@
 #!/usr/bin/env bash
 # Like LeetGPU "Submit": all functional tests, then the performance test, then resource usage.
-# Usage: ./submit.sh solutions/v1.cu [submit|functional|perf|extra]
+# Usage: ./submit.sh solutions/v1.cu [submit|functional|perf|extra|position]
+#   position runs the perf shape once with coordinate-coded inputs and per-tile checks
 #   submit (default) everything; functional or perf runs only that part;
 #   extra runs larger and odd shapes that LeetGPU does not test (N up to 100,000, M up to 100,000, d from 1 to 128)
 # The output is also saved to results/<name>-<timestamp>.txt.
 set -uo pipefail
 if [[ $# -lt 1 || ! -f $1 ]]; then
-    echo "usage: $(basename "$0") <solution.cu> [submit|functional|perf|extra]   (e.g. solutions/v1.cu)" >&2
+    echo "usage: $(basename "$0") <solution.cu> [submit|functional|perf|extra|position]   (e.g. solutions/v1.cu)" >&2
     exit 64
 fi
 src=$(realpath "$1")
 mode=${2:-submit}
-case $mode in submit | functional | perf | extra) ;; *) echo "unknown mode: $mode" >&2; exit 64 ;; esac
+case $mode in submit | functional | perf | extra | position) ;; *) echo "unknown mode: $mode" >&2; exit 64 ;; esac
 cd "$(dirname "$0")"
 source harness/common.sh
 build "$src"
 
 name=$(basename "${src%.cu}")
+[[ $mode == position ]] && name=${name}-position
 [[ $name == cublas_ref && -n ${CUBLAS_TF32:-} && ${CUBLAS_TF32} != 0 ]] && name=cublas_ref_tf32
 mkdir -p results
 out=results/$name-$(date +%Y%m%d-%H%M%S).txt

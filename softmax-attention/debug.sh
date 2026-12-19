@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Run a solution under compute-sanitizer to find the faulting source line.
-# Usage: ./debug.sh solutions/v1.cu [example|functional|perf|extra] [memcheck|racecheck|synccheck|initcheck]
+# Usage: ./debug.sh solutions/v1.cu [example|functional|perf|extra|position] [memcheck|racecheck|synccheck|initcheck]
 #   memcheck  (default) out-of-bounds and misaligned accesses
 #   racecheck shared-memory data races (e.g. a missing __syncthreads)
 #   synccheck __syncthreads() reached by only some threads of a block
 #   initcheck reads of uninitialized global memory
 set -euo pipefail
 if [[ $# -lt 1 || ! -f $1 ]]; then
-    echo "usage: $(basename "$0") <solution.cu> [example|functional|perf|extra] [memcheck|racecheck|synccheck|initcheck]" >&2
+    echo "usage: $(basename "$0") <solution.cu> [example|functional|perf|extra|position] [memcheck|racecheck|synccheck|initcheck]" >&2
     exit 64
 fi
 src=$(realpath "$1")
