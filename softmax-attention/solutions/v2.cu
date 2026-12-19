@@ -227,6 +227,8 @@ __device__ __forceinline__ float sum_expf_float4(float4 f4, float max_value) {
 
 // 类似于Apex FMHA做法.
 __global__ void fused_softmax_attention(const float* Q, const float* K, const float* V, float* output) {
+    const float SCALING_FACTOR = rsqrtf(float(D_FOR_PERF));
+
     __shared__ float qsub[TILE_M][D_FOR_PERF];
     __shared__ float ksub[TILE_N][D_FOR_PERF];
     __shared__ float vsub[TILE_D][N_FOR_PERF];  // TODO: ksub,vsub使用同一块shared memory
@@ -278,7 +280,7 @@ __global__ void fused_softmax_attention(const float* Q, const float* K, const fl
                     sum += qstripe.z * kstripe.z;
                     sum += qstripe.w * kstripe.w;
                 }
-                smsub[j * THREADS_XY + threadIdx.y][i * TILE_N + k * THREADS_XY + threadIdx.x] = sum * rsqrtf(float(D_FOR_PERF));
+                smsub[j * THREADS_XY + threadIdx.y][i * TILE_N + k * THREADS_XY + threadIdx.x] = sum * SCALING_FACTOR;
             }
         }
         __syncthreads();
