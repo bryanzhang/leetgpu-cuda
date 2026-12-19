@@ -19,6 +19,6 @@ solution_libs "$src"
 name=$(basename "${src%.cu}")
 mkdir -p build
 # shellcheck disable=SC2086
-nvcc $NVCC_FLAGS -lineinfo -o "build/$name.debug" harness/harness.cu "$src" $HARNESS_LIBS $SOLUTION_LIBS
+nvcc $NVCC_FLAGS -lineinfo -o "build/$name.debug" harness/harness.cu "$src" $HARNESS_LIBS $SOLUTION_LIBS "${FLASH_FLAGS[@]}"
 # Guards off: their padding would hide out-of-bounds reads from compute-sanitizer.
 HARNESS_GUARDS=0 compute-sanitizer --tool "$tool" --show-backtrace device "build/$name.debug" "$mode"

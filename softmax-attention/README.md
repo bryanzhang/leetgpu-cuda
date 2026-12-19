@@ -68,6 +68,36 @@ Taken from the challenge definition (`challenges/medium/6_softmax_attention/chal
 - CUDA 12.8, compiled with `-O3 -arch=sm_80 -rdc=true`, so register counts match what LeetGPU
   shows. Override with `NVCC_FLAGS="..." ./submit.sh ...`.
 
+## FlashAttention 2 (local only)
+
+```bash
+./submit.sh solutions/v0-flashattention-lib.cu perf
+./compare-flash.sh
+```
+
+This baseline uses the [official FlashAttention 2.8.3.post2 CUDA kernels](https://github.com/Dao-AILab/flash-attention/releases/tag/v2.8.3.post2)
+for SM80. The first build needs CUDA, PyTorch with CUDA, curl and tar. It verifies
+the PyPI source archive with SHA-256, extracts it under `~/.cache/leetgpu` by
+default, and caches the two FP16 forward objects in `build/`. It uses PyTorch's
+headers and libraries without installing a Python extension.
+
+- One batch, one head, no causal mask or dropout. M query rows share N key/value
+  rows. At (512, 256, 128) on A100 the library heuristic selects two KV splits.
+  Both the forward kernel and the combine kernel are timed.
+- `fa_fp32_interface` times the challenge's `solve`, including conversion of
+  Q/K/V to FP16 and output back to FP32 on every call. FlashAttention 2 on CUDA
+  accepts FP16 or BF16 inputs. `fa_native_fp16` times the same attention kernels
+  with FP16 inputs ready and leaves the output in FP16. For d < 128 the wrapper
+  zero-pads rows to 128 while retaining the original scale.
+- `compare-flash.sh` checks v7, `v8_1xtf32`, and both FlashAttention paths
+  against the same CPU reference on the performance input. It reports the median
+  of seven round medians in microseconds. Each round has 24 interleaved groups
+  with 96 warm calls per CUDA event interval.
+  The regular `submit.sh` harness times isolated calls and also tests cold L2.
+- The FP16 conversions can exceed the FP32 tolerance. In particular, `position`
+  uses V values up to 261247, beyond FP16's maximum finite value of 65504.
+  LeetGPU disallows external libraries. Use this baseline for local measurements only.
+
 ## cuBLAS (local only)
 
 LeetGPU does not allow cuBLAS, but it is a useful yardstick for early versions:

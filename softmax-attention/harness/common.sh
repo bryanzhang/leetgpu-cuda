@@ -9,6 +9,12 @@ HARNESS_LIBS="-lcupti -lpthread -Xlinker -rpath -Xlinker /usr/local/cuda-12.8/ta
 solution_libs() {
     SOLUTION_LIBS=""
     USES_CUBLAS=0
+    FLASH_FLAGS=()
+    if [[ $(basename "$1") == v0-flashattention-lib.cu ]]; then
+        source harness/flash_attention.sh
+        flash_attention_flags || exit 1
+        echo "FlashAttention 2.8.3.post2 FP16 is for local comparison only. Use perf for timing." >&2
+    fi
     if grep -qi "cublas" "$1"; then
         SOLUTION_LIBS="-lcublas"
         USES_CUBLAS=1
@@ -24,7 +30,7 @@ build() {
     BIN=build/$name
     PTXAS_LOG=build/$name.ptxas.log
     # shellcheck disable=SC2086
-    if ! nvcc $NVCC_FLAGS -Xptxas -v -o "$BIN" harness/harness.cu "$src" $HARNESS_LIBS $SOLUTION_LIBS 2> "$PTXAS_LOG"; then
+    if ! nvcc $NVCC_FLAGS -Xptxas -v -o "$BIN" harness/harness.cu "$src" $HARNESS_LIBS $SOLUTION_LIBS "${FLASH_FLAGS[@]}" 2> "$PTXAS_LOG"; then
         grep -v "^ptxas info" "$PTXAS_LOG" >&2
         echo "Compile error" >&2
         exit 1

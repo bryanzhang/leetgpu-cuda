@@ -25,11 +25,12 @@ out=results/$name-$(date +%Y%m%d-%H%M%S).txt
 {
     extra_note=""
     [[ $USES_CUBLAS -eq 1 ]] && extra_note=", uses cuBLAS: local comparison only"
+    [[ $name == v0-flashattention-lib* ]] && extra_note=", FlashAttention 2.8.3.post2 FP16, local comparison only"
     echo "== $name  ($(nvcc --version | grep -o 'release [0-9.]*'), flags: $NVCC_FLAGS, mode: $mode$extra_note)"
     "$BIN" "$mode"
     status=$?
     echo
-    echo "Resource usage (ptxas -v; kernels inside cuBLAS are not listed here, see the occupancy table):"
+    echo "Resource usage (ptxas -v; separately compiled library kernels are not listed here, see the occupancy table):"
     python3 harness/resource_usage.py "$PTXAS_LOG"
     echo
     if [[ $status -eq 0 ]]; then echo "Result: Success"; else echo "Result: Failed"; fi
