@@ -198,9 +198,9 @@ const int N_FOR_PERF = 256;
 
 // TODO: 尝试改为8(y)*16(x),增加block数.
 const int THREADS_XY = 16;  // D_FOR_PERF必须被4 * THREADS_XY整除!
-const int TILE_M = THREADS_XY;  // 16, 必须是THREADS_XY的倍数，且必须是WARPS_PER_THREADS的倍数.
-const int TILE_N = THREADS_XY;  // 32, 必须是THREADS_XY的倍数, 且必须是32的倍数
-const int TILE_D = THREADS_XY;  // 16, 必须是THREADS_XY的倍数.
+const int TILE_M = THREADS_XY;  // 必须是THREADS_XY的倍数，且必须是WARPS_PER_THREADS的倍数.
+const int TILE_N = THREADS_XY;  // 必须是THREADS_XY的倍数, 且必须是32的倍数
+const int TILE_D = THREADS_XY;  // 必须是THREADS_XY的倍数.
 
 const int THREADS_PER_BLOCK = THREADS_XY * THREADS_XY;
 const int WARPS_PER_THREADS = THREADS_PER_BLOCK / 32;  // 需要被
@@ -289,7 +289,10 @@ __global__ void fused_softmax_attention(const float* Q, const float* K, const fl
                     sum += qstripe.z * kstripe.z;
                     sum += qstripe.w * kstripe.w;
                 }
-                smsub[j * THREADS_XY + threadIdx.y][i * TILE_N + k * THREADS_XY + threadIdx.x] = sum * SCALING_FACTOR;
+		int r = j * THREADS_XY + threadIdx.y; 
+                int c = i * TILE_N + k * THREADS_XY + threadIdx.x;
+		// smsub[r][c] = sum * SCALING_FACTOR;
+		smsub[r][c ^ ((r & 1) << 4)] = sum * SCALING_FACTOR;
             }
         }
         __syncthreads();
@@ -324,11 +327,11 @@ __global__ void fused_softmax_attention(const float* Q, const float* K, const fl
 	        if (4 * c < TILE_D) {	
 		    int r = j * THREADS_XY + threadIdx.y;
                     float4 f4 = *(float4*)&V[r * D_FOR_PERF + i * TILE_D + 4 * c];
-		    int swizzled = xor_swizzle<N_FOR_PERF>(c, r);
-                    vsub[4 * c][swizzled] = f4.x;
-                    vsub[4 * c + 1][swizzled] = f4.y;
-                    vsub[4 * c + 2][swizzled] = f4.z;
-                    vsub[4 * c + 3][swizzled] = f4.w;
+		    int base = r ^ (c << 4) ^ (c << 2);
+		    vsub[4 * c    ][base     ] = f4.x;
+		    vsub[4 * c + 1][base ^  4] = f4.y;
+		    vsub[4 * c + 2][base ^  8] = f4.z;
+		    vsub[4 * c + 3][base ^ 12] = f4.w;
 		}
             }
         }
@@ -343,10 +346,10 @@ __global__ void fused_softmax_attention(const float* Q, const float* K, const fl
 #pragma unroll
                 for (int l = 0; l < N_FOR_PERF / 4; ++l) {
                     float4 smstripe, vstripe;
-                    smstripe = *(float4*)&smsub[j * THREADS_XY + threadIdx.y][4 * l];
-                    // TODO: reduce bank-conflicts.
-		    int r = k * THREADS_XY + threadIdx.x;
-                    vstripe = *(float4*)&vsub[r][4 * xor_swizzle<N_FOR_PERF>(r, l)];
+		    int r = j * THREADS_XY + threadIdx.y;
+		    smstripe = *(float4*)&smsub[r][(4 * l) ^ ((r & 1) << 4)];
+		    int rr = k * THREADS_XY + threadIdx.x;
+		    vstripe = *(float4*)&vsub[rr][4 * (l ^ rr ^ (rr >> 2))];
                     sum += smstripe.x * vstripe.x;
                     sum += smstripe.y * vstripe.y;
                     sum += smstripe.z * vstripe.z;
