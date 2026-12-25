@@ -250,9 +250,26 @@ __global__ void fused_softmax_attention(const float* Q, const float* K, const fl
 
     auto pipe = cuda::make_pipeline();
 
-    auto prefetch_ksub = [&](int i, int slot) {
-        // load ksub，不转置
+    auto prefetch_qksub = [&](int i, int slot) {
         pipe.producer_acquire();
+        if (i == 0) {  // load qsub, 不转置.
+            // 使用grid-stride loop.TILE_M * D_FOR_PERF最好能被THREADS_XY * THREADS_XY * 4整除.
+#pragma unroll
+            for (int i = 0; i < TILE_M * D_FOR_PERF; i += THREADS_XY * THREADS_XY * 4) {
+                int id_1d = 4 * tid + i;
+	        int r = (id_1d / D_FOR_PERF), c = (id_1d % D_FOR_PERF);
+		cuda::memcpy_async(
+                    &qsub[r][c],
+		    &Q[(blockIdx.x * TILE_M + r) * D_FOR_PERF + c],
+		    cuda::aligned_size_t<16>(sizeof(float4)),
+                    pipe
+		);
+                // float4 f4 = *(float4*)&Q[(blockIdx.x * TILE_M + r) * D_FOR_PERF + c];
+                // *(float4*)&qsub[r][c] = f4;
+            }
+        }
+
+        // load ksub，不转置
         // 使用grid-stride loop,能天然适配多个参数 (TILE_N * D_FOR_PERF被THREADS_XY * THREADS_XY * 4整除最好)
 #pragma unroll
         for (int j = 0; j < TILE_N * D_FOR_PERF; j += THREADS_XY * THREADS_XY * 4) {
@@ -268,26 +285,16 @@ __global__ void fused_softmax_attention(const float* Q, const float* K, const fl
         pipe.producer_commit();
     };
 
-    // load qsub, 不转置.
-    // 使用grid-stride loop.TILE_M * D_FOR_PERF最好能被THREADS_XY * THREADS_XY * 4整除.
-#pragma unroll
-    for (int i = 0; i < TILE_M * D_FOR_PERF; i += THREADS_XY * THREADS_XY * 4) {
-        int id_1d = 4 * tid + i;
-	int r = (id_1d / D_FOR_PERF), c = (id_1d % D_FOR_PERF);
-        float4 f4 = *(float4*)&Q[(blockIdx.x * TILE_M + r) * D_FOR_PERF + c];
-        *(float4*)&qsub[r][c] = f4;
-    }
-
     // 流水线prologue: 第一次加载ksub
     int cur = 0;
-    prefetch_ksub(0, cur);
+    prefetch_qksub(0, cur);
 
 // #pragma unroll
     for (int i = 0; i < N_FOR_PERF / TILE_N; ++i, cur ^= 1) {
 	cuda::pipeline_consumer_wait_prior<0>(pipe);
 	__syncthreads();
         if (i + 1 < N_FOR_PERF / TILE_N) {
-            prefetch_ksub(i + 1, cur ^ 1);
+            prefetch_qksub(i + 1, cur ^ 1);
         }
 
         // 计算logits
