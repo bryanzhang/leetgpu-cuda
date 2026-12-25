@@ -244,13 +244,11 @@ __global__ void fused_softmax_attention(const float* Q, const float* K, const fl
     __shared__ alignas(16) float smsub[TILE_M][N_FOR_PERF];  // softmax sub matrix
     MatrixKSub& ksub = *reinterpret_cast<MatrixKSub*>(kvbuf);
     MatrixVSub& vsub = *reinterpret_cast<MatrixVSub*>(kvbuf);
-    __shared__ cuda::pipeline_shared_state<cuda::thread_scope_block, 2> state;
 
     unsigned int tid = threadIdx.y * THREADS_XY + threadIdx.x;
     int warp_id = tid / 32, lane_id = (tid % 32);
 
-    auto block = cooperative_groups::this_thread_block();
-    auto pipe = cuda::make_pipeline(block, &state);
+    auto pipe = cuda::make_pipeline();
 
     auto prefetch_ksub = [&](int i, int slot) {
         // load ksub，不转置
@@ -286,33 +284,34 @@ __global__ void fused_softmax_attention(const float* Q, const float* K, const fl
 
 // #pragma unroll
     for (int i = 0; i < N_FOR_PERF / TILE_N; ++i, cur ^= 1) {
+	cuda::pipeline_consumer_wait_prior<0>(pipe);
+	__syncthreads();
         if (i + 1 < N_FOR_PERF / TILE_N) {
             prefetch_ksub(i + 1, cur ^ 1);
         }
-        pipe.consumer_wait();
 
         // 计算logits
 #pragma unroll
 	for (int l = 0; l < TILE_M * TILE_N; l += THREADS_XY * THREADS_XY) {  // grid-stride loop,TILE_M * TILE_N最好能被THREADS_XY*THREADS_XY整除.
 	    int id_1d = tid + l;
 	    int r = (id_1d / TILE_N), c = (id_1d % TILE_N);
-            float4 sum = {};
+            float sum = {};
 #pragma unroll
             for (int m = 0; m < D_FOR_PERF / 4; ++m) {
                 float4 qstripe, kstripe;
                 qstripe = *(float4*)&qsub[r][4 * m];
                 kstripe = *(float4*)&ksub[cur][c][4 * xor_swizzle<D_FOR_PERF>(c, m)];
                 // NOTE: 查看ptx代码是否做了向量化乘法加速？
-                sum.x += qstripe.x * kstripe.x;
-                sum.y += qstripe.y * kstripe.y;
-                sum.z += qstripe.z * kstripe.z;
-                sum.w += qstripe.w * kstripe.w;
+                sum += qstripe.x * kstripe.x;
+                sum += qstripe.y * kstripe.y;
+                sum += qstripe.z * kstripe.z;
+                sum += qstripe.w * kstripe.w;
             }
-            smsub[r][((c + i * TILE_N) ^ ((r & 1) << 4))] = (sum.x + sum.y + sum.z + sum.w) * SCALING_FACTOR;
+            smsub[r][((c + i * TILE_N) ^ ((r & 1) << 4))] = sum * SCALING_FACTOR;
 	}
-        __syncthreads();
         pipe.consumer_release();
     }
+    __syncthreads();
 
     // standard softmax.
     // reduce出max和sum, 一个warp处理一行.
@@ -353,18 +352,18 @@ __global__ void fused_softmax_attention(const float* Q, const float* K, const fl
 	for (int j = 0; j < TILE_M * TILE_D; j += THREADS_XY * THREADS_XY) {  // grid-stride loop. TILE_M*TILE_D最好能整除THREADS_XY*THREADS_XY
 	    int id_1d = tid + j;
 	    int r = (id_1d / TILE_D), c = (id_1d % TILE_D);
-	    float4 sum = {};
+	    float sum = {};
 #pragma unroll
 	    for (int l = 0; l  < N_FOR_PERF / 4; ++l) {
                 float4 smstripe, vstripe;
                 smstripe = *(float4*)&smsub[r][(4 * l) ^ ((r & 1) << 4)];
                 vstripe = *(float4*)&vsub[c][4 * (l ^ c ^ (c >> 2))];
-                sum.x += smstripe.x * vstripe.x;
-                sum.y += smstripe.y * vstripe.y;
-                sum.z += smstripe.z * vstripe.z;
-                sum.w += smstripe.w * vstripe.w;
+                sum += smstripe.x * vstripe.x;
+                sum += smstripe.y * vstripe.y;
+                sum += smstripe.z * vstripe.z;
+                sum += smstripe.w * vstripe.w;
             }
-            output[(blockIdx.x * TILE_M + r) * D_FOR_PERF + i * TILE_D + c] = sum.x + sum.y + sum.z + sum.w;
+            output[(blockIdx.x * TILE_M + r) * D_FOR_PERF + i * TILE_D + c] = sum;
 	}
         __syncthreads();
     }
