@@ -198,14 +198,68 @@ const int M_FOR_PERF = 512;
 const int D_FOR_PERF = 128;
 const int N_FOR_PERF = 256;
 
+// ==== 以下为可调优项目 ====
+// NOTE(junhaozhang): 约束条件:
+// 1.TILE_M * D_FOR_PERF最好是THREADS_PER_BLOCK*4的倍数以全block工作 (Q加载)
+// 2.TILE_N * D_FOR_PERF最好是THREADS_PER_BLOCK*4的倍数以全block工作 (K加载)
+// 3.TILE_M * TILE_N最好是THREADS_PER_BLOCK的倍数以全block工作 (Q*K计算)
+// 4.TILE_D * N_FOR_PERF最好能被4*THREADS_PER_BLOCK整除以全block工作 (V加载)
+// 5.TILE_M * TILE_D最好是THREADS_PER_BLOCK的倍数以全block工作 (P*V计算)
+// 6.TILE_M必须是WARPS_PER_THREADS的倍数以满足softmax计算效率
+// 7.M_FOR_PERF % TILE_M == 0
+// 8.N_FOR_PERF % TILE_N == 0
+// 9.D_FOR_PERF % TILE_D == 0
+// 10.THREADS_PER_BLOCK % 32 == 0
+// 11.TILE_D % 4 == 0
 // TODO: 尝试改为8(y)*16(x),增加block数.
-const int THREADS_XY = 16;  // D_FOR_PERF必须被4 * THREADS_XY整除!
-const int TILE_M = THREADS_XY;  // 必须是THREADS_XY的倍数，且必须是WARPS_PER_THREADS的倍数.
-const int TILE_N = THREADS_XY;  // 必须是THREADS_XY的倍数, 且必须是32的倍数
-const int TILE_D = THREADS_XY;  // 必须是THREADS_XY的倍数.
+const int THREADS_PER_BLOCK = 128;
+const int TILE_M = 16;
+const int TILE_N = 16;
+const int TILE_D = 16;
+// ==========================
 
-const int THREADS_PER_BLOCK = THREADS_XY * THREADS_XY;
-const int WARPS_PER_THREADS = THREADS_PER_BLOCK / 32;  // 需要被
+const int WARPS_PER_THREADS = THREADS_PER_BLOCK / 32;
+
+// 当前实现支持的固定矩阵维度
+static_assert(D_FOR_PERF == 128);
+static_assert(N_FOR_PERF == 256);
+// Block 参数
+static_assert(THREADS_PER_BLOCK >= 32);
+static_assert(THREADS_PER_BLOCK <= 1024);
+static_assert(THREADS_PER_BLOCK % 32 == 0);
+// Tile 参数
+static_assert(TILE_M > 0 && TILE_N > 0 && TILE_D > 0);
+static_assert(M_FOR_PERF % TILE_M == 0);
+static_assert(N_FOR_PERF % TILE_N == 0);
+static_assert(D_FOR_PERF % TILE_D == 0);
+static_assert(TILE_D % 4 == 0);
+// Softmax
+static_assert(TILE_M % WARPS_PER_THREADS == 0);
+// Q 加载
+static_assert(
+		    TILE_M * D_FOR_PERF % (4 * THREADS_PER_BLOCK) == 0);
+// K 加载
+static_assert(
+		    TILE_N * D_FOR_PERF % (4 * THREADS_PER_BLOCK) == 0);
+// Q × K
+static_assert(
+		    TILE_M * TILE_N % THREADS_PER_BLOCK == 0);
+// V 加载
+static_assert(
+		    TILE_D * N_FOR_PERF % (4 * THREADS_PER_BLOCK) == 0);
+// P × V
+static_assert(
+		    TILE_M * TILE_D % THREADS_PER_BLOCK == 0);
+
+//TODO: dynamic shared memory supporting!
+// 静态共享内存容量
+constexpr int K_WORDS = 2 * TILE_N * D_FOR_PERF;
+constexpr int V_WORDS = TILE_D * N_FOR_PERF;
+constexpr int SMEM_BYTES = sizeof(float) * (
+		    TILE_M * (D_FOR_PERF + N_FOR_PERF)
+		        + (K_WORDS > V_WORDS ? K_WORDS : V_WORDS)
+		);
+static_assert(SMEM_BYTES <= 48 * 1024);
 
 __device__ __forceinline__ float max_float4(float4 v)
 {
@@ -245,7 +299,7 @@ __global__ void fused_softmax_attention(const float* Q, const float* K, const fl
     MatrixKSub& ksub = *reinterpret_cast<MatrixKSub*>(kvbuf);
     MatrixVSub& vsub = *reinterpret_cast<MatrixVSub*>(kvbuf);
 
-    unsigned int tid = threadIdx.y * THREADS_XY + threadIdx.x;
+    unsigned int tid = threadIdx.x;
     int warp_id = tid / 32, lane_id = (tid % 32);
 
     auto pipe = cuda::make_pipeline();
@@ -253,9 +307,9 @@ __global__ void fused_softmax_attention(const float* Q, const float* K, const fl
     auto prefetch_qksub = [&](int i, int slot) {
         pipe.producer_acquire();
         if (i == 0) {  // load qsub, 不转置.
-            // 使用grid-stride loop.TILE_M * D_FOR_PERF最好能被THREADS_XY * THREADS_XY * 4整除.
+            // 使用grid-stride loop.TILE_M * D_FOR_PERF最好能被THREADS_PER_BLOCK * 4整除.
 #pragma unroll
-            for (int i = 0; i < TILE_M * D_FOR_PERF; i += THREADS_XY * THREADS_XY * 4) {
+            for (int i = 0; i < TILE_M * D_FOR_PERF; i += THREADS_PER_BLOCK * 4) {
                 int id_1d = 4 * tid + i;
 	        int r = (id_1d / D_FOR_PERF), c = (id_1d % D_FOR_PERF);
 		cuda::memcpy_async(
@@ -264,15 +318,13 @@ __global__ void fused_softmax_attention(const float* Q, const float* K, const fl
 		    cuda::aligned_size_t<16>(sizeof(float4)),
                     pipe
 		);
-                // float4 f4 = *(float4*)&Q[(blockIdx.x * TILE_M + r) * D_FOR_PERF + c];
-                // *(float4*)&qsub[r][c] = f4;
             }
         }
 
         // load ksub，不转置
-        // 使用grid-stride loop,能天然适配多个参数 (TILE_N * D_FOR_PERF被THREADS_XY * THREADS_XY * 4整除最好)
+        // 使用grid-stride loop,能天然适配多个参数 (TILE_N * D_FOR_PERF被THREADS_PER_BLOCK * 4整除最好)
 #pragma unroll
-        for (int j = 0; j < TILE_N * D_FOR_PERF; j += THREADS_XY * THREADS_XY * 4) {
+        for (int j = 0; j < TILE_N * D_FOR_PERF; j += THREADS_PER_BLOCK * 4) {
             int id_1d = 4 * tid + j;
             int r = (id_1d / D_FOR_PERF), c = (id_1d % D_FOR_PERF);
             cuda::memcpy_async(
@@ -299,7 +351,7 @@ __global__ void fused_softmax_attention(const float* Q, const float* K, const fl
 
         // 计算logits
 #pragma unroll
-	for (int l = 0; l < TILE_M * TILE_N; l += THREADS_XY * THREADS_XY) {  // grid-stride loop,TILE_M * TILE_N最好能被THREADS_XY*THREADS_XY整除.
+	for (int l = 0; l < TILE_M * TILE_N; l += THREADS_PER_BLOCK) {  // grid-stride loop,TILE_M * TILE_N最好能被THREADS_PER_BLOCK整除.
 	    int id_1d = tid + l;
 	    int r = (id_1d / TILE_N), c = (id_1d % TILE_N);
             float sum = {};
@@ -342,7 +394,7 @@ __global__ void fused_softmax_attention(const float* Q, const float* K, const fl
     for (int i = 0; i < D_FOR_PERF / TILE_D; ++i) {
         // load tile v,转置
 #pragma unroll
-	for (int j = 0; j < N_FOR_PERF * TILE_D; j += 4 * THREADS_XY * THREADS_XY) {  // grid-stride loop, N_FOR_PERF * TILE_D最好能被4*THREADS_XY*THREADS_XY整除.
+	for (int j = 0; j < N_FOR_PERF * TILE_D; j += 4 * THREADS_PER_BLOCK) {  // grid-stride loop, N_FOR_PERF * TILE_D最好能被4*THREADS_PER_BLOCK整除.
 	    int id_1d = 4 * tid + j;
 	    int r = (id_1d / TILE_D), c = (id_1d % TILE_D);
             float4 f4 = *(float4*)&V[r * D_FOR_PERF + i * TILE_D + c];
@@ -356,7 +408,7 @@ __global__ void fused_softmax_attention(const float* Q, const float* K, const fl
 
         // 分块计算softmax * vsub，并直接写入output.
 #pragma unroll
-	for (int j = 0; j < TILE_M * TILE_D; j += THREADS_XY * THREADS_XY) {  // grid-stride loop. TILE_M*TILE_D最好能整除THREADS_XY*THREADS_XY
+	for (int j = 0; j < TILE_M * TILE_D; j += THREADS_PER_BLOCK) {  // grid-stride loop. TILE_M*TILE_D最好能整除THREADS_PER_BLOCK
 	    int id_1d = tid + j;
 	    int r = (id_1d / TILE_D), c = (id_1d % TILE_D);
 	    float sum = {};
@@ -380,7 +432,7 @@ __global__ void fused_softmax_attention(const float* Q, const float* K, const fl
 extern "C" void solve(const float* Q, const float* K, const float* V, float* output, int M, int N,
                       int d) {
     if (M == M_FOR_PERF && N == N_FOR_PERF && d == D_FOR_PERF) {
-        dim3 block(THREADS_XY, THREADS_XY);
+        dim3 block(THREADS_PER_BLOCK);
         fused_softmax_attention<<<(M_FOR_PERF + TILE_M - 1) / TILE_M, block>>>(Q, K, V, output);
     } else {
         naive_solve(Q, K, V, output, M, N, d);
