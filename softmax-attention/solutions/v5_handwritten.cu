@@ -251,6 +251,9 @@ static_assert(
 static_assert(
 		    TILE_M * TILE_D % THREADS_PER_BLOCK == 0);
 
+// for swizzle
+static_assert(TILE_D <= N_FOR_PERF / 4);
+
 //TODO: dynamic shared memory supporting!
 // 静态共享内存容量
 constexpr int K_WORDS = 2 * TILE_N * D_FOR_PERF;
@@ -259,7 +262,8 @@ constexpr int SMEM_BYTES = sizeof(float) * (
 		    TILE_M * (D_FOR_PERF + N_FOR_PERF)
 		        + (K_WORDS > V_WORDS ? K_WORDS : V_WORDS)
 		);
-static_assert(SMEM_BYTES <= 48 * 1024);
+static_assert(SMEM_BYTES <= 163 * 1024);
+static_assert(SMEM_BYTES % 16 == 0);
 
 __device__ __forceinline__ float max_float4(float4 v)
 {
@@ -434,6 +438,17 @@ __global__ void fused_softmax_attention(const float* Q, const float* K, const fl
 extern "C" void solve(const float* Q, const float* K, const float* V, float* output, int M, int N,
                       int d) {
     if (M == M_FOR_PERF && N == N_FOR_PERF && d == D_FOR_PERF) {
+        if (SMEM_BYTES > 48 * 1024) {
+	    cudaError_t err = cudaFuncSetAttribute(
+	        fused_softmax_attention,
+	        cudaFuncAttributeMaxDynamicSharedMemorySize,
+	        SMEM_BYTES
+            );
+	    if (err == cudaSuccess) {
+	        naive_solve(Q, K, V, output, M, N, d);
+	        return;
+	    }
+        }
         dim3 block(THREADS_PER_BLOCK);
         fused_softmax_attention<<<(M_FOR_PERF + TILE_M - 1) / TILE_M, block, SMEM_BYTES>>>(Q, K, V, output);
     } else {
