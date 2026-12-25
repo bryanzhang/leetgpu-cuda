@@ -444,7 +444,7 @@ extern "C" void solve(const float* Q, const float* K, const float* V, float* out
 	        cudaFuncAttributeMaxDynamicSharedMemorySize,
 	        SMEM_BYTES
             );
-	    if (err == cudaSuccess) {
+	    if (err != cudaSuccess) {
 	        naive_solve(Q, K, V, output, M, N, d);
 	        return;
 	    }
