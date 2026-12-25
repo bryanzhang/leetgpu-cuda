@@ -212,7 +212,7 @@ const int N_FOR_PERF = 256;
 // 10.THREADS_PER_BLOCK % 32 == 0
 // 11.TILE_D % 4 == 0
 // TODO: 尝试改为8(y)*16(x),增加block数.
-const int THREADS_PER_BLOCK = 128;
+const int THREADS_PER_BLOCK = 256;
 const int TILE_M = 16;
 const int TILE_N = 16;
 const int TILE_D = 16;
@@ -251,6 +251,9 @@ static_assert(
 static_assert(
 		    TILE_M * TILE_D % THREADS_PER_BLOCK == 0);
 
+// for swizzle
+static_assert(TILE_D <= N_FOR_PERF / 4);
+
 //TODO: dynamic shared memory supporting!
 // 静态共享内存容量
 constexpr int K_WORDS = 2 * TILE_N * D_FOR_PERF;
@@ -259,7 +262,8 @@ constexpr int SMEM_BYTES = sizeof(float) * (
 		    TILE_M * (D_FOR_PERF + N_FOR_PERF)
 		        + (K_WORDS > V_WORDS ? K_WORDS : V_WORDS)
 		);
-static_assert(SMEM_BYTES <= 48 * 1024);
+static_assert(SMEM_BYTES <= 163 * 1024);
+static_assert(SMEM_BYTES % 16 == 0);
 
 __device__ __forceinline__ float max_float4(float4 v)
 {
@@ -289,15 +293,17 @@ __device__ __forceinline__ int xor_swizzle(int r, int c) {
 
 // 类似于Apex FMHA做法.
 __global__ void fused_softmax_attention(const float* Q, const float* K, const float* V, float* output) {
+    extern __shared__ __align__(16) char dyn_sm[];
     const float SCALING_FACTOR = rsqrtf(float(D_FOR_PERF));
     using MatrixKSub = float[2][TILE_N][D_FOR_PERF];
     using MatrixVSub = float[TILE_D][N_FOR_PERF];
-    __shared__ alignas(16) float qsub[TILE_M][D_FOR_PERF];
-    const size_t kbuf_size = 2 * TILE_N * D_FOR_PERF, vbuf_size = TILE_D * N_FOR_PERF;
-    __shared__ alignas(16) float kvbuf[kbuf_size > vbuf_size ? kbuf_size : vbuf_size];
-    __shared__ alignas(16) float smsub[TILE_M][N_FOR_PERF];  // softmax sub matrix
+    using MatrixQSub = float[TILE_M][D_FOR_PERF];
+    using MatrixSMSub = float[TILE_M][N_FOR_PERF];
+    MatrixQSub& qsub = *reinterpret_cast<MatrixQSub*>(dyn_sm);
+    char* kvbuf = dyn_sm + sizeof(MatrixQSub);
     MatrixKSub& ksub = *reinterpret_cast<MatrixKSub*>(kvbuf);
     MatrixVSub& vsub = *reinterpret_cast<MatrixVSub*>(kvbuf);
+    MatrixSMSub& smsub = *reinterpret_cast<MatrixSMSub*>(kvbuf + sizeof(float) * (K_WORDS > V_WORDS ? K_WORDS : V_WORDS));  // softmax sub matrix
 
     unsigned int tid = threadIdx.x;
     int warp_id = tid / 32, lane_id = (tid % 32);
@@ -432,8 +438,19 @@ __global__ void fused_softmax_attention(const float* Q, const float* K, const fl
 extern "C" void solve(const float* Q, const float* K, const float* V, float* output, int M, int N,
                       int d) {
     if (M == M_FOR_PERF && N == N_FOR_PERF && d == D_FOR_PERF) {
+        if (SMEM_BYTES > 48 * 1024) {
+	    cudaError_t err = cudaFuncSetAttribute(
+	        fused_softmax_attention,
+	        cudaFuncAttributeMaxDynamicSharedMemorySize,
+	        SMEM_BYTES
+            );
+	    if (err != cudaSuccess) {
+	        naive_solve(Q, K, V, output, M, N, d);
+	        return;
+	    }
+        }
         dim3 block(THREADS_PER_BLOCK);
-        fused_softmax_attention<<<(M_FOR_PERF + TILE_M - 1) / TILE_M, block>>>(Q, K, V, output);
+        fused_softmax_attention<<<(M_FOR_PERF + TILE_M - 1) / TILE_M, block, SMEM_BYTES>>>(Q, K, V, output);
     } else {
         naive_solve(Q, K, V, output, M, N, d);
     }
