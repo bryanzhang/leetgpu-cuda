@@ -211,11 +211,10 @@ const int N_FOR_PERF = 256;
 // 9.D_FOR_PERF % TILE_D == 0
 // 10.THREADS_PER_BLOCK % 32 == 0
 // 11.TILE_D % 4 == 0
-// TODO: 尝试改为8(y)*16(x),增加block数.
-const int THREADS_PER_BLOCK = 256;
-const int TILE_M = 16;
-const int TILE_N = 16;
-const int TILE_D = 16;
+const int THREADS_PER_BLOCK = 128;
+const int TILE_M = 4;
+const int TILE_N = 32;
+const int TILE_D = 32;
 // ==========================
 
 const int WARPS_PER_THREADS = THREADS_PER_BLOCK / 32;
