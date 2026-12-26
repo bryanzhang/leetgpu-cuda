@@ -203,7 +203,7 @@ const int N_FOR_PERF = 256;
 // 1.TILE_M * D_FOR_PERF最好是THREADS_PER_BLOCK*4的倍数以全block工作 (Q加载)
 // 2.TILE_N * D_FOR_PERF最好是THREADS_PER_BLOCK*4的倍数以全block工作 (K加载)
 // 3.TILE_M * TILE_N最好是THREADS_PER_BLOCK*4的倍数以全block工作 (Q*K计算)
-// 4.TILE_D * N_FOR_PERF最好能被4*THREADS_PER_BLOCK整除以全block工作 (V加载)
+// 4.TILE_D * N_FOR_PERF最好能被16*THREADS_PER_BLOCK整除以全block工作 (V加载)
 // 5.TILE_M * TILE_D最好是THREADS_PER_BLOCK的倍数以全block工作 (P*V计算)
 // 6.TILE_M必须是WARPS_PER_THREADS的倍数以满足softmax计算效率
 // 7.M_FOR_PERF % TILE_M == 0
@@ -211,9 +211,9 @@ const int N_FOR_PERF = 256;
 // 9.D_FOR_PERF % TILE_D == 0
 // 10.THREADS_PER_BLOCK % 32 == 0
 // 11.TILE_D % 4 == 0
-const int THREADS_PER_BLOCK = 256;
+const int THREADS_PER_BLOCK = 64;
 const int TILE_M = 16;
-const int TILE_N = 16;
+const int TILE_N = 64;
 const int TILE_D = 16;
 // ==========================
 
@@ -242,7 +242,7 @@ static_assert(
 		    TILE_N * D_FOR_PERF % (4 * THREADS_PER_BLOCK) == 0);
 // Q × K
 static_assert(
-		    TILE_M * TILE_N % THREADS_PER_BLOCK == 0);
+		    TILE_M * TILE_N % (4 * THREADS_PER_BLOCK) == 0);
 // V 加载
 static_assert(
 		    TILE_D * N_FOR_PERF % (4 * THREADS_PER_BLOCK) == 0);
@@ -287,17 +287,6 @@ __device__ __forceinline__ int xor_swizzle(int r, int c) {
         return (c ^ (r & 7));
     } else {
         return (((c >> 5) << 5) | ((c & 31) ^ (r & 31)));
-    }
-}
-
-__device__ __forceinline__ outer4(float4 (&acc)[4], float a0, float a1, float a2, float a3, float4 b) {
-    const float a[4] = {a0, a1, a2, a3};
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        acc[i].x += a[i] * b.x;
-	acc[i].y += a[i] * b.y;
-	acc[i].z += a[i] * b.z;
-	acc[i].w += a[i] * b.w;
     }
 }
 
@@ -367,9 +356,8 @@ __global__ void fused_softmax_attention(const float* Q, const float* K, const fl
 
         // 计算logits
 #pragma unroll
-	for (int l = 0; l < TILE_M * TILE_N; l += 4 * THREADS_PER_BLOCK) {  // grid-stride loop,TILE_M * TILE_N最好能被THREADS_PER_BLOCK*4整除.
-	    int id_1d = 4 * tid + l;
-	    int r = (id_1d / TILE_N), c = (id_1d % TILE_N);
+	for (int id_1d = tid; id_1d < (TILE_M / 4) * (TILE_N / 4); id_1d += THREADS_PER_BLOCK) {  // grid-stride loop,TILE_M * TILE_N最好能被THREADS_PER_BLOCK*4整除.
+	    int r = 4 * (id_1d / (TILE_N / 4)), c = 4 * (id_1d % (TILE_N / 4));
             float4 sums[4] = {};
 #pragma unroll
             for (int m = 0; m < D_FOR_PERF / 4; ++m) {
@@ -383,11 +371,32 @@ __global__ void fused_softmax_attention(const float* Q, const float* K, const fl
 #pragma unroll
 		for (int n =0; n < 4; ++n) {
                     sums[n].x += qstripe[n].x * kstripe[0].x;
-                    sums[n]. += qstripe.y * kstripe.y;
-                    sums[2] += qstripe.z * kstripe.z;
-                sums[3] += qstripe.w * kstripe.w;
+                    sums[n].y += qstripe[n].x * kstripe[1].x;
+                    sums[n].z += qstripe[n].x * kstripe[2].x;
+                    sums[n].w += qstripe[n].x * kstripe[3].x;
+                    sums[n].x += qstripe[n].y * kstripe[0].y;
+                    sums[n].y += qstripe[n].y * kstripe[1].y;
+                    sums[n].z += qstripe[n].y * kstripe[2].y;
+                    sums[n].w += qstripe[n].y * kstripe[3].y;
+                    sums[n].x += qstripe[n].z * kstripe[0].z;
+                    sums[n].y += qstripe[n].z * kstripe[1].z;
+                    sums[n].z += qstripe[n].z * kstripe[2].z;
+                    sums[n].w += qstripe[n].z * kstripe[3].z;
+                    sums[n].x += qstripe[n].w * kstripe[0].w;
+                    sums[n].y += qstripe[n].w * kstripe[1].w;
+                    sums[n].z += qstripe[n].w * kstripe[2].w;
+                    sums[n].w += qstripe[n].w * kstripe[3].w;
+		}
             }
-            smsub[r][((c + i * TILE_N) ^ ((r & 1) << 4))] = sum * SCALING_FACTOR;
+#pragma unroll
+	    for (int m = 0; m < 4; ++m) {
+		int row = r + m;
+		int col = (i * TILE_N + c) ^ ((row & 1) << 4);
+                smsub[row][col] = sums[m].x * SCALING_FACTOR;
+                smsub[row][col + 1] = sums[m].y * SCALING_FACTOR;
+                smsub[row][col + 2] = sums[m].z * SCALING_FACTOR;
+                smsub[row][col + 3] = sums[m].w * SCALING_FACTOR;
+	    }
 	}
         pipe.consumer_release();
     }
